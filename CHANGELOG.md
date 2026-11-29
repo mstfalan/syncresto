@@ -1,5 +1,28 @@
 # SyncResto POS - Changelog & Yapılanlar
 
+## v1.7.13+75 (29 Kasım 2026)
+
+### Yeni — Tartılı ürün ve barkod
+- Tartılı ürüne dokununca / ürün barkodu okutulunca **"Terazi etiketini okutun"** penceresi. Üründe elle giriş açıksa aynı pencerede **gram | Kg | TL** kutusu (TL'de tutarı aşmayan en büyük miktar).
+- Adisyon ekranında **barkod okutma alanı**: ürün barkodu, varyant barkodu, terazi etiketi (EAN-13). Art arda okutmalar sırayla eklenir; ekran değişirse okutma eklenmez ve uyarı verir.
+- Tartı bilgisi kalem notu olarak taşınır ("0,750 Kg x 1.800,00 TL"); **fiş üreten koda dokunulmadı**. Çevrimdışı tartılı satış desteklenir.
+- Kurallar Web POS ve sunucuyla ortak fixture ile birebir (`test/tarti_parite_test.dart`).
+
+### Yeni — Zayi
+- İkramın yanında **Zayi** düğmesi (ayrı yetki, ayrı sebep listesi, sebep zorunlu). Zayi kalemi müşteri adisyon ve kapanış fişinde **basılmaz**; mutfak fişi değişmez. Bu sürümde yalnız çevrimiçi.
+
+### Yeni — Ayarlar ve görünüm
+- **Tek Ayarlar ekranı**: Satış Ekranı · Fişler · Yazıcılar · Cihaz ve Bağlantı. Panel varsayılanı / "bu kasaya özel" modeli. Güncellenen kasada fiş ayarları **kendiliğinden değişmez**.
+- **En Çok Tercih Edilenler** kategorisi (panelden yönetilir), aramada yalnız ürün adı + Türkçe harf duyarsız arama.
+- Yeni ürün kartları (okunaklı ad/fiyat, baş harf dairesi, tartılı ve seçenekli işareti) ve tek tip rozetler; son eklenen satır kısa vurguyla gelir.
+
+### Yeni — Hızlı satış
+- "Başka kasada açık" uyarısında **Bu kasaya al** düğmesi.
+- **Sadece Hızlı Satış** kipi (panelden): masalar yerine giriş ekranı görünümünde kasa seçimi.
+
+### Teknik
+- SQLite **v25** (tartı/barkod kolonları, ayar önbelleği) ve **v26** (zayi). Doğrulamalı göç; mevcut veri korunur.
+
 ## v1.7.6+68 (19 Eylül 2026)
 
 ### Bug Fix — Çevrimdışı mutfak fişinde ÜRÜN SEÇİMİ kayboluyordu (kritik)

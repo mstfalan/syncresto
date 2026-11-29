@@ -210,7 +210,7 @@ extension _TartiBarkod on _AddItemModalState {
       } catch (_) {}
     }
 
-    if (!mounted || widget.ticketId != ticketIdAninda) {
+    if (!mounted || widget.ticketId != ticketIdAninda || _sahiplikKapaniyor) {
       eklenmedi();
       return;
     }
@@ -415,17 +415,20 @@ extension _TartiBarkod on _AddItemModalState {
   // ---------- hizli satis: adisyon baska kasaya alindi mi ----------
   /// Hizli satis adisyonu yalniz sahibi kasada devam eder. Baska bir kasa "Bu kasaya al" dediyse bu ekran
   /// bir sonraki yenilemede fark eder, kasiyere soyler ve kapanir (iki kasa ayni adisyona yazmasin).
-  Future<void> _hizliSatisSahiplikKontrol(Map<String, dynamic> ticket) async {
-    if (!widget.quickSale || _sahiplikKapaniyor) return;
+  /// Donus true = adisyon baska kasaya alinmis: bayrak kalkar, uyari ARKADA acilir (cagiran pencereyi beklemez).
+  Future<bool> _hizliSatisSahiplikKontrol(Map<String, dynamic> ticket) async {
+    if (!widget.quickSale) return false;
+    if (_sahiplikKapaniyor) return true;
     try {
       final acan = ticket['opened_by_device']?.toString();
       final prefs = await SharedPreferences.getInstance();
       final buKasa = prefs.getString('pos_device_display_name');
-      if (!QuickSaleRules.baskaKasadaAcik(openedByDevice: acan, buKasa: buKasa)) return;
-      if (!mounted || _sahiplikKapaniyor) return;
+      if (!QuickSaleRules.baskaKasadaAcik(openedByDevice: acan, buKasa: buKasa)) return false;
+      if (!mounted) return false;
+      if (_sahiplikKapaniyor) return true;
       _sahiplikKapaniyor = true;
       LogService().logAction('Hizli satis adisyonu baska kasaya alinmis, ekran kapaniyor', details: {'acan': acan, 'bu_kasa': buKasa});
-      await showDialog<void>(
+      showDialog<void>(
         context: context,
         barrierDismissible: false,
         builder: (ctx) => AlertDialog(
@@ -434,9 +437,13 @@ extension _TartiBarkod on _AddItemModalState {
               style: const TextStyle(fontSize: 15)),
           actions: [TextButton(onPressed: () => Navigator.of(ctx).pop(), child: const Text('Tamam'))],
         ),
-      );
-      if (mounted) widget.onClose();
-    } catch (_) {}
+      ).then((_) {
+        if (mounted) widget.onClose();
+      });
+      return true;
+    } catch (_) {
+      return false;
+    }
   }
 
   // ---------- gorunum yardimcilari ----------

@@ -1568,6 +1568,16 @@ class _TablesScreenState extends State<TablesScreen> {
         }
         await _loadData(silent: true);
         if (!mounted) return;
+        // _loadData(silent) suren yenilemeye denk gelirse hemen doner -> liste bayat kalir ve ayni uyari yeniden
+        // cikardi. Sunucunun yazdigi kasa adini yerel masa kaydina isle.
+        final yeniAd = d['opened_by_device']?.toString();
+        if (yeniAd != null && yeniAd.isNotEmpty) {
+          for (final t in _tables) {
+            if (t is Map && _safeInt(t['id']) == _safeInt(masa['id'])) {
+              try { t['opened_by_device'] = yeniAd; } catch (_) {}
+            }
+          }
+        }
         await _hizliSatisBaslat(salon); // artik bu kasanin adisyonu -> normal akis
         return;
       case 'lan_only':

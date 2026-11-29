@@ -345,7 +345,7 @@ class _AddItemModalState extends State<AddItemModal> {
               _ticketItems = items;
               _ticketInfo = ticket;
             });
-            _hizliSatisSahiplikKontrol(ticket); // 1.7.13: adisyon baska kasaya alindiysa bu ekran kapanir
+            await _hizliSatisSahiplikKontrol(ticket); // 1.7.13: adisyon baska kasaya alindiysa bu ekran kapanir (yalniz prefs okur, pencereyi beklemez)
           } else {
             // ticket null ama ticketData var — belki doğrudan ticket objesi
             if (ticketData['items'] != null) {
@@ -403,6 +403,7 @@ class _AddItemModalState extends State<AddItemModal> {
       final fresh = _products.where((p) => _safeInt(p['id']) == pid).firstOrNull;
       if (fresh != null) product = fresh;
     }
+    if (_sahiplikKapaniyor) return; // 1.7.13: hizli satis adisyonu baska kasaya alindi -> bu kasadan urun eklenmez
     // 1.7.13 TARTILI URUN: once tarti penceresi (tartilida combo/varyant yok)
     if (TartiKurallari.gerekli(product)) {
       await _tartiAc(Map<String, dynamic>.from(product));
@@ -3824,6 +3825,7 @@ class _AddItemModalState extends State<AddItemModal> {
     if (!mounted) return;
     // Ödenmemiş ürünleri bul
     await _loadTicketItems();
+    if (!mounted || _sahiplikKapaniyor) return; // 1.7.13: adisyon baska kasaya alindi -> bu kasadan KAPATILMAZ
     final activeItems = _ticketItems.where((i) => i['status'] != 'cancelled').toList();
     // 3 Agu 2026 IKRAM: ikram kalemler payItems'a GONDERILMEZ (parasi alinmayacak) —
     // backend close() ikram dusumunu kendisi authoritative yapar. Ikram haric tum

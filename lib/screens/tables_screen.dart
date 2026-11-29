@@ -1536,9 +1536,39 @@ class _TablesScreenState extends State<TablesScreen> {
       case 'ok':
         break;
       case 'other_device':
-        await _bilgiDialog('Başka kasada açık',
-            'Bu hızlı satış adisyonu ${r.deviceName ?? "başka"} kasasında açık. Hızlı satış adisyonu yalnız açan kasada devam eder; '
-            'her kasa için ayrı hızlı satış salonu kullanın.');
+        // 1.7.13: "Bu kasaya al" — kasiyer kasa degistirdi / diger kasa kapali kaldi. Adisyon bu kasaya gecer.
+        final tid = _safeInt(masa['current_ticket_id']) ?? _safeInt(masa['active_ticket_id']);
+        final al = await showDialog<bool>(
+          context: context,
+          builder: (ctx) => AlertDialog(
+            title: const Text('Başka kasada açık'),
+            content: Text(
+                'Bu hızlı satış adisyonu ${r.deviceName ?? "başka"} kasasında açık. Hızlı satış adisyonu yalnız açan kasada devam eder.\n\n'
+                'Adisyonu bu kasaya alırsanız satışa buradan devam edilir; ${r.deviceName ?? "diğer"} kasası bu adisyona artık giremez. '
+                'O kasada satış ekranı açıksa önce kapatın.',
+                style: const TextStyle(fontSize: 15)),
+            actions: [
+              TextButton(onPressed: () => Navigator.of(ctx).pop(false), child: const Text('Vazgeç')),
+              if (tid != null && widget.apiService.isOnline)
+                ElevatedButton.icon(
+                  onPressed: () => Navigator.of(ctx).pop(true),
+                  icon: const Icon(Icons.swap_horiz),
+                  label: const Text('Bu kasaya al'),
+                  style: ElevatedButton.styleFrom(backgroundColor: const Color(0xFFF59E0B), foregroundColor: Colors.white),
+                ),
+            ],
+          ),
+        );
+        if (al != true || tid == null || !mounted) return;
+        final d = await widget.apiService.devralTicket(ticketId: tid, waiterId: waiterId);
+        if (!mounted) return;
+        if (d['success'] != true) {
+          _showError(d['error']?.toString() ?? 'Adisyon bu kasaya alınamadı');
+          return;
+        }
+        await _loadData(silent: true);
+        if (!mounted) return;
+        await _hizliSatisBaslat(salon); // artik bu kasanin adisyonu -> normal akis
         return;
       case 'lan_only':
         await _bilgiDialog('Başka kasada açık (LAN)',

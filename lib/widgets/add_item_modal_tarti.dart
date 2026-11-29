@@ -412,6 +412,33 @@ extension _TartiBarkod on _AddItemModalState {
     }).catchError((_) {});
   }
 
+  // ---------- hizli satis: adisyon baska kasaya alindi mi ----------
+  /// Hizli satis adisyonu yalniz sahibi kasada devam eder. Baska bir kasa "Bu kasaya al" dediyse bu ekran
+  /// bir sonraki yenilemede fark eder, kasiyere soyler ve kapanir (iki kasa ayni adisyona yazmasin).
+  Future<void> _hizliSatisSahiplikKontrol(Map<String, dynamic> ticket) async {
+    if (!widget.quickSale || _sahiplikKapaniyor) return;
+    try {
+      final acan = ticket['opened_by_device']?.toString();
+      final prefs = await SharedPreferences.getInstance();
+      final buKasa = prefs.getString('pos_device_display_name');
+      if (!QuickSaleRules.baskaKasadaAcik(openedByDevice: acan, buKasa: buKasa)) return;
+      if (!mounted || _sahiplikKapaniyor) return;
+      _sahiplikKapaniyor = true;
+      LogService().logAction('Hizli satis adisyonu baska kasaya alinmis, ekran kapaniyor', details: {'acan': acan, 'bu_kasa': buKasa});
+      await showDialog<void>(
+        context: context,
+        barrierDismissible: false,
+        builder: (ctx) => AlertDialog(
+          title: const Text('Adisyon başka kasaya alındı'),
+          content: Text('Bu hızlı satış adisyonu $acan kasasına alındı. Satışa o kasadan devam edilir; bu ekran kapanacak.',
+              style: const TextStyle(fontSize: 15)),
+          actions: [TextButton(onPressed: () => Navigator.of(ctx).pop(), child: const Text('Tamam'))],
+        ),
+      );
+      if (mounted) widget.onClose();
+    } catch (_) {}
+  }
+
   // ---------- gorunum yardimcilari ----------
   /// Tek tip rozet (IKRAM turuncu, ZAYI kirmizi, TARTILI mavi, mutfaga gitmeyen gri...).
   Widget _rozet(String metin, Color renk, {IconData? ikon, bool kucuk = false}) {

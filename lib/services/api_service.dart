@@ -1391,6 +1391,29 @@ class ApiService {
     return IkramRules.aktifSebepler(cached);
   }
 
+  /// 1.7.13 — HIZLI SATIS ADISYONUNU BU KASAYA AL ("baska kasada acik" uyarisindaki dugme). Yalniz cevrimici.
+  /// Sunucu adisyonun acan kasasini BU kasanin adiyla degistirir; para/kalem/fis durumuna dokunmaz.
+  Future<Map<String, dynamic>> devralTicket({required int ticketId, required int waiterId}) async {
+    if (!_connectivity.isOnline) {
+      return {'success': false, 'error': 'Adisyonu bu kasaya almak için internet bağlantısı gerekli'};
+    }
+    try {
+      final r = await _dio.put('/api/pos/tickets/$ticketId/devral', data: {'waiter_id': waiterId});
+      final data = r.data is Map ? Map<String, dynamic>.from(r.data) : <String, dynamic>{'success': true};
+      if (data['success'] != false) {
+        _logService.logAction('Hizli satis adisyonu bu kasaya alindi',
+            details: {'ticket_id': ticketId, 'onceki': data['onceki'], 'yeni': data['opened_by_device']});
+      }
+      return data;
+    } on DioException catch (e) {
+      final sc = e.response?.statusCode;
+      final msg = sc == 404
+          ? 'Sunucu güncel değil, adisyon bu kasaya alınamadı'
+          : (e.response?.data is Map ? ((e.response!.data as Map)['error']?.toString() ?? e.message) : e.message);
+      return {'success': false, 'error': msg};
+    }
+  }
+
   /// 1.7.13 ZAYI sebepleri (ikram sebepleriyle ayni kalip). Uc yoksa (eski sunucu) / hata -> onbellek; o da bossa
   /// bos liste -> pencere "sebep tanimli degil" der, islem yapilamaz (guvenli taraf).
   Future<List<Map<String, dynamic>>> getZayiReasons() async {

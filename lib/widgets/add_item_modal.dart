@@ -129,6 +129,7 @@ class _AddItemModalState extends State<AddItemModal> {
   Future<void> _okutmaKuyrugu = Future<void>.value();
   int _okutmaBekleyen = 0;
   bool _tartiPencereAcik = false;
+  bool _sahiplikKapaniyor = false; // 1.7.13: hizli satis adisyonu baska kasaya alindi
   static bool _favIlkAcilisYapildi = false; // uygulama acilisindan sonraki ilk satis ekrani
   late final bool Function(KeyEvent) _barkodTusIsleyici = _barkodTus;
   void _yenile(VoidCallback f) => setState(f); // part dosyasi icin
@@ -344,6 +345,7 @@ class _AddItemModalState extends State<AddItemModal> {
               _ticketItems = items;
               _ticketInfo = ticket;
             });
+            _hizliSatisSahiplikKontrol(ticket); // 1.7.13: adisyon baska kasaya alindiysa bu ekran kapanir
           } else {
             // ticket null ama ticketData var — belki doğrudan ticket objesi
             if (ticketData['items'] != null) {

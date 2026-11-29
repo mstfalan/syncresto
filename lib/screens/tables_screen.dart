@@ -1015,7 +1015,6 @@ class _TablesScreenState extends State<TablesScreen> {
     );
   }
 
-  @override
   // ==================== 1.7.13 — SADECE HIZLI SATIS ====================
   // Panel > POS Ayarlari > "Sadece Hizli Satis" (masaustu kasa) acik VE bu kasada en az bir hizli satis salonu
   // varsa masalar ekrani yerine kasa secim ekrani cizilir. Salon yoksa (silinmis / henuz gelmemis) kasa bos
@@ -1040,9 +1039,13 @@ class _TablesScreenState extends State<TablesScreen> {
 
   void _yalnizHizliOtoAc() {
     if (_yalnizHizliOtoAcildi || !_yalnizHizliAktif || _hizliSalonlar.length != 1) return;
+    // Bu ekran en ustte degilken (giris ekrani / acik masa / ayarlar ustteyken) ACMA; bayrak takilmaz, uste gelince dener.
+    if (!(ModalRoute.of(context)?.isCurrent ?? false)) return;
     _yalnizHizliOtoAcildi = true;
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (mounted && _yalnizHizliAktif && _hizliSalonlar.length == 1) _kasaSec(_hizliSalonlar.first);
+      if (mounted && (ModalRoute.of(context)?.isCurrent ?? false) && _yalnizHizliAktif && _hizliSalonlar.length == 1) {
+        _kasaSec(_hizliSalonlar.first);
+      }
     });
   }
 
@@ -1074,7 +1077,8 @@ class _TablesScreenState extends State<TablesScreen> {
           return KasaSecimSalonu(salon: s, ad: s['name']?.toString() ?? 'Hızlı Satış', acikAdet: o.adet, acikTutar: o.tutar);
         }).toList(),
         onSalon: _kasaSec,
-        onCikis: _logout,
+        onCikis: _logout, // sag ustteki "Çıkış Yap" (onayli)
+        onKilitle: _switchWaiter, // kart altindaki "Kilitle / garson değiştir" (aninda; altta ekran birakmaz)
         onAyarlar: _openPrinterSettings,
         onOfflineVeriler: _openOfflineDataModal,
         ekRozet: FailedPrintBadge(color: const Color(0xFFDC2626), onTap: _openFailedPrintModal),

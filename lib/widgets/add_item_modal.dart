@@ -3950,6 +3950,10 @@ class _AddItemModalState extends State<AddItemModal> {
   Future<void> _printAndCloseTicket(String paymentMethod) async {
     await _okutmaKuyrugunuBekle(); // 1.7.13: okutulan urunler yazilmadan baslamasin (kuyruk bossa aninda gecer)
     if (!mounted) return;
+    if (widget.quickSale) { // 1.7.13: hizli satis adisyonu baska kasaya alindiysa bu kasadan islem YOK (normal masada akis ayni)
+      await _loadTicketItems();
+      if (!mounted || _sahiplikKapaniyor) return;
+    }
     final label = paymentMethod == 'cash' ? 'Nakit' : 'Kredi Karti';
     final confirmed = await showDialog<bool>(
       context: context,
@@ -4278,6 +4282,7 @@ class _AddItemModalState extends State<AddItemModal> {
     if (!mounted) return;
     // Ticket items'ı yenile
     await _loadTicketItems();
+    if (!mounted || _sahiplikKapaniyor) return; // 1.7.13: adisyon baska kasaya alindi
     final activeItems = _ticketItems.where((i) => i['status'] != 'cancelled').toList();
     if (activeItems.isEmpty) return;
 
@@ -4366,6 +4371,7 @@ class _AddItemModalState extends State<AddItemModal> {
     }
 
     await _loadTicketItems();
+    if (!mounted || _sahiplikKapaniyor) return; // 1.7.13: adisyon baska kasaya alindi
     final activeItems = _ticketItems.where((i) => i['status'] != 'cancelled').toList();
     if (activeItems.isEmpty) return;
 
@@ -4424,6 +4430,10 @@ class _AddItemModalState extends State<AddItemModal> {
   Future<void> _voidTicket() async {
     await _okutmaKuyrugunuBekle(); // 1.7.13: okutulan urunler yazilmadan baslamasin (kuyruk bossa aninda gecer)
     if (!mounted) return;
+    if (widget.quickSale) { // 1.7.13: hizli satis adisyonu baska kasaya alindiysa bu kasadan islem YOK (normal masada akis ayni)
+      await _loadTicketItems();
+      if (!mounted || _sahiplikKapaniyor) return;
+    }
     // Sebep seçtir — admin panelinde tanimlanan iptal sebepleri (panel_pos_cancel_reasons).
     // Ürün iptali pattern'i ile ayni davranis (line 759 _cancelSelectedItem)
     final reasons = await widget.apiService.getCancelReasons();
@@ -5298,6 +5308,10 @@ class _AddItemModalState extends State<AddItemModal> {
 
   /// İndirim dialog
   Future<void> _openDiscountDialog() async {
+    if (widget.quickSale) { // 1.7.13: hizli satis adisyonu baska kasaya alindiysa bu kasadan islem YOK (normal masada akis ayni)
+      await _loadTicketItems();
+      if (!mounted || _sahiplikKapaniyor) return;
+    }
     double? discount;
     String type = 'percentage';
 
@@ -5881,8 +5895,10 @@ class _AddItemModalState extends State<AddItemModal> {
                         )
                       : Padding(
                           padding: const EdgeInsets.fromLTRB(8, 6, 6, 6),
-                          child: Row(
+                          child: LayoutBuilder(builder: (ctx, kisit) => Row(
                             children: [
+                              // dar kartta (1024 px ekran, 6 sutun) daire yer kaplamasin: ad alani daralip tasiyordu
+                              if (kisit.maxWidth >= 132) ...[
                               Container(
                                 width: 34,
                                 height: 34,
@@ -5895,9 +5911,10 @@ class _AddItemModalState extends State<AddItemModal> {
                                     style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold, color: isOutOfStock ? Colors.grey[600] : renk)),
                               ),
                               const SizedBox(width: 8),
+                              ],
                               Expanded(child: metin),
                             ],
-                          ),
+                          )),
                         ),
                 ),
                 if (tartili || secenekli)
@@ -8965,7 +8982,7 @@ class _IkramDialogState extends State<_IkramDialog> {
                             const SizedBox(height: 16),
                             Padding(
                               padding: const EdgeInsets.only(bottom: 8),
-                              child: Text('Ödenmiş / bölünmüş kalemler (ikram edilemez)',
+                              child: Text(_zayi ? 'Ödenmiş / bölünmüş / ikramlı kalemler (zayi yapılamaz)' : 'Ödenmiş / bölünmüş kalemler (ikram edilemez)',
                                   style: TextStyle(fontWeight: FontWeight.bold, color: Colors.green[700])),
                             ),
                             ...odenmisler.map((item) => _kalemSatiri(item, kilitli: true)),

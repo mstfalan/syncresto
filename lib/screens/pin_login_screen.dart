@@ -77,6 +77,8 @@ class _PinLoginScreenState extends State<PinLoginScreen>
   @override
   void initState() {
     super.initState();
+    // 1.7.13: "Sadece Hizli Satis" onbellekten okunsun (soguk acilista da masa sayaclari gizlensin)
+    AyarKaynagi.instance.baslat().then((_) { if (mounted) setState(() {}); }).catchError((_) {});
     _shakeCtrl = AnimationController(
       vsync: this,
       duration: const Duration(milliseconds: 450),
@@ -1347,6 +1349,7 @@ class KasaSecimEkrani extends StatelessWidget {
   final List<KasaSecimSalonu> salonlar;
   final void Function(Map<String, dynamic> salon) onSalon;
   final VoidCallback onCikis;
+  final VoidCallback? onKilitle; // verilmezse kart altindaki baglanti onCikis'i cagirir
   final VoidCallback onAyarlar;
   final VoidCallback? onOfflineVeriler;
   final Widget? ekRozet; // cikmayan fis rozeti vb.
@@ -1361,6 +1364,7 @@ class KasaSecimEkrani extends StatelessWidget {
     required this.salonlar,
     required this.onSalon,
     required this.onCikis,
+    this.onKilitle,
     required this.onAyarlar,
     this.onOfflineVeriler,
     this.ekRozet,
@@ -1529,7 +1533,7 @@ class KasaSecimEkrani extends StatelessWidget {
                 )),
           const SizedBox(height: 6),
           TextButton.icon(
-            onPressed: onCikis,
+            onPressed: onKilitle ?? onCikis,
             icon: const Icon(Icons.lock_outline, size: 18),
             label: const Text('Kilitle / garson değiştir'),
             style: TextButton.styleFrom(foregroundColor: const Color(0xFF6B7280)),

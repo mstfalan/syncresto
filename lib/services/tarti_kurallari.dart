@@ -145,6 +145,13 @@ class TartiKurallari {
     return k.isEmpty ? tartiNotu : '$tartiNotu | $k';
   }
 
+  /// Tartili kalemin notunu ayir: ilk " | " oncesi tarti metni, sonrasi kullanicinin serbest notu.
+  static ({String tarti, String serbest}) notAyir(String? notes) {
+    final n = notes ?? '';
+    final i = n.indexOf(' | ');
+    return i < 0 ? (tarti: n.trim(), serbest: '') : (tarti: n.substring(0, i).trim(), serbest: n.substring(i + 3).trim());
+  }
+
   /// Yazilan degeri ALT BIRIM tam sayisina cevirir (web elleCoz + ortak sinir denetimi).
   /// [altAd]/[anaAd] yalniz hata metinleri icindir.
   static ElleSonuc elleCoz(String? ham, ElleKip kip, int factor, double baz, {String altAd = '', String anaAd = ''}) {

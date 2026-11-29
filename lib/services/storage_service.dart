@@ -357,6 +357,9 @@ class StorageService {
   // Acikken varyantli urune tiklaninca varyant dialogu, varyantsiz urun direkt sepete.
   // Key PUBLIC — printer_settings (yazar) + add_item_modal (okur) ayni prefs anahtarini paylasir.
   static const String variantOnTapKey = 'variant_dialog_on_tap';
+  // POS 1.7.13: satis ekrani ayarlari (yoksa true)
+  static const String barkodAlaniKey = 'barkod_alani';
+  static const String yalnizAdAraKey = 'yalniz_ad_ara';
   Future<bool> getVariantDialogOnTap() async {
     return _prefsOrNull?.getBool(variantOnTapKey) ?? false;
   }

@@ -2,6 +2,7 @@ import 'dart:convert';
 import 'dart:io';
 import 'package:dio/dio.dart';   // 6 Agu 2026 — icerik kilidi (400) hatasini kullaniciya anlamli gostermek icin
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart'; // 1.7.13: barkod okuyucu tus yakalama
 import 'package:provider/provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import '../services/api_service.dart';
@@ -15,6 +16,15 @@ import '../services/storage_service.dart';
 import '../services/combo_calculator.dart';
 import '../providers/theme_provider.dart';
 import 'kitchen_print_retry_modal.dart';
+// POS 1.7.13 — tartili urun + barkod + favoriler + arama (mantik: add_item_modal_tarti.dart)
+import '../services/tarti_kurallari.dart';
+import '../services/barkod_cozucu.dart';
+import '../services/barkod_tamponu.dart';
+import '../services/urun_arama.dart';
+import '../services/local_db_service.dart';
+import 'tarti_penceresi.dart';
+
+part 'add_item_modal_tarti.dart';
 
 /// 3 Agu 2026 — YENI KALEM OTO-SECIM kurallari (saf; test/pos_oto_secim_test.dart dogrular).
 /// Mustafa: liste ters sirali (en yeni ustte) — o kalem ayni anda SECILI de gelsin.
@@ -105,6 +115,22 @@ class _AddItemModalState extends State<AddItemModal> {
   final ImageCacheService _imageCache = ImageCacheService();
   bool _imageCacheReady = false;
   bool _variantOnTap = false; // ayar: urune tiklayinca varyant secimi acilsin mi
+
+  // ---- POS 1.7.13: tarti / barkod / favoriler / arama (mantik add_item_modal_tarti.dart'ta) ----
+  bool _barkodAlani = true; // ayar: barkod okutma alani
+  bool _yalnizAdAra = true; // ayar: aramada yalniz urun adi
+  bool _favGoster = false; // panel: En Cok Tercih Edilenler bu kasada gosterilsin
+  List<int> _favIds = const [];
+  TeraziAyari _terazi = TeraziAyari.varsayilan;
+  final TextEditingController _barkodCtrl = TextEditingController();
+  final FocusNode _barkodOdak = FocusNode();
+  final BarkodTamponu _barkodTampon = BarkodTamponu();
+  Future<void> _okutmaKuyrugu = Future<void>.value();
+  int _okutmaBekleyen = 0;
+  bool _tartiPencereAcik = false;
+  static bool _favIlkAcilisYapildi = false; // uygulama acilisindan sonraki ilk satis ekrani
+  late final bool Function(KeyEvent) _barkodTusIsleyici = _barkodTus;
+  void _yenile(VoidCallback f) => setState(f); // part dosyasi icin
 
   int? _safeInt(dynamic value) {
     if (value == null) return null;
@@ -214,6 +240,7 @@ class _AddItemModalState extends State<AddItemModal> {
   @override
   void initState() {
     super.initState();
+    _tartiBaslat();
     _init();
   }
 
@@ -240,10 +267,12 @@ class _AddItemModalState extends State<AddItemModal> {
       print('[AddItemModal] Ödeme yöntemleri yüklenemedi: $e');
     }
     await _loadData();
+    await _satisAyarlariniYukle(); // 1.7.13: barkod alani, arama, terazi ayari, favoriler
   }
 
   @override
   void dispose() {
+    _tartiKapat();
     _searchController.dispose();
     super.dispose();
   }
@@ -329,14 +358,11 @@ class _AddItemModalState extends State<AddItemModal> {
 
   void _filterProducts() {
     setState(() {
-      _filteredProducts = _products.where((p) {
-        if (_selectedCategoryId != null) {
-          if (_safeInt(p['category_id']) != _selectedCategoryId) return false;
-        }
+      // 1.7.13: favori kategorisi (paneldeki sirayla) + "yalniz urun adinda ara" + Turkce harf duyarsiz arama
+      _filteredProducts = _filtreKaynagi().where((p) {
+        if (!_kategoriUyar(p)) return false;
         if (_searchQuery.isNotEmpty) {
-          final name = (p['name'] ?? '').toString().toLowerCase();
-          final desc = (p['description'] ?? '').toString().toLowerCase();
-          if (!name.contains(_searchQuery) && !desc.contains(_searchQuery)) return false;
+          if (!UrunArama.eslesir(p as Map, _searchQuery, yalnizAd: _yalnizAdAra)) return false;
         }
         final isActive = p['is_active'] == 1 || p['is_active'] == true;
         if (!isActive) return false;
@@ -351,7 +377,7 @@ class _AddItemModalState extends State<AddItemModal> {
   }
 
   void _onSearch(String query) {
-    _searchQuery = query.toLowerCase().trim();
+    _searchQuery = query.trim();
     _filterProducts();
   }
 
@@ -365,6 +391,11 @@ class _AddItemModalState extends State<AddItemModal> {
     if (pid != null) {
       final fresh = _products.where((p) => _safeInt(p['id']) == pid).firstOrNull;
       if (fresh != null) product = fresh;
+    }
+    // 1.7.13 TARTILI URUN: once tarti penceresi (tartilida combo/varyant yok)
+    if (TartiKurallari.gerekli(product)) {
+      await _tartiAc(Map<String, dynamic>.from(product));
+      return;
     }
     // COMBO SECIM (Fable denetimli): combo_enabled + gecerli kural -> combo secim ekrani.
     // Karar: extra hediye BACKEND uretir (panel/web birebir) — POS N odenen kalem ekler, hediyeyi
@@ -2216,6 +2247,12 @@ class _AddItemModalState extends State<AddItemModal> {
       return;
     }
 
+    // KİLİT 4 — 1.7.13 TARTILI KALEM: miktar/fiyat tartidan gelir, sonradan degismez (sunucu da 400 der).
+    if (_tartiliKalem(item)) {
+      _showError('Tartılı ürünün miktarı/fiyatı değiştirilemez. Ürünü iptal edip yeniden tartın.');
+      return;
+    }
+
     // KİLİT 3 — 28 Eki 2026 BÖLÜNMÜŞ KALEMDE İÇERİK/FİYAT DEĞİŞMEZ (sunucu da 400 der).
     // Parçalar ana satırın kopyasıdır; tek üyenin varyantı/fiyatı değişirse grup toplamı
     // ürün fiyatından kopar. Not serbest (Not Ekle), fiyat/seçim kilitli.
@@ -2583,7 +2620,10 @@ class _AddItemModalState extends State<AddItemModal> {
       'ticket_items_count': _ticketItems.length,
       'all_items': _ticketItems.map((i) => '${i['id']}:${i['product_name']}').toList(),
     });
-    final currentNote = secili['notes']?.toString() ?? '';
+    // 1.7.13 TARTILI KALEM: bastaki tarti metni ("0,780 Kg x 1.700,00 TL") kutuya GELMEZ — kasiyer silemez,
+    // hazir not cipleri virgullerini bozamaz. Kutu yalniz serbest kismi gosterir; kayitta geri birlestirilir.
+    final _tartiNotParca = _tartiliKalem(secili) ? TartiKurallari.notAyir(secili['notes']?.toString()) : null;
+    final currentNote = _tartiNotParca != null ? _tartiNotParca.serbest : (secili['notes']?.toString() ?? '');
     final controller = TextEditingController(text: currentNote);
 
     // Ürünün category_id'sini bul + MUTLAK FIYAT modeli icin urun kaydini sakla
@@ -2912,7 +2952,7 @@ class _AddItemModalState extends State<AddItemModal> {
       final ticketId = widget.ticketId;
       if (itemId == null) return;
 
-      final note = result['note'] as String? ?? '';
+      var note = result['note'] as String? ?? '';
       final chipsPrice = result['extraPrice'] as double? ?? 0;
       final freeSum = result['freeSum'] as double? ?? 0;
       final priceDirty = result['priceDirty'] as bool? ?? true;
@@ -2956,6 +2996,15 @@ class _AddItemModalState extends State<AddItemModal> {
           if (base < 0) base = currentUnitPrice;
           newUnitPrice = base + chipsPrice + freeSum;
         }
+      }
+
+      // 1.7.13 TARTILI KALEM: fiyat degismez (tutar tartidan gelir); not = tarti metni + serbest not.
+      if (_tartiNotParca != null) {
+        if (newUnitPrice != null) {
+          _showError('Tartılı ürünün fiyatı değiştirilemez. Ürünü iptal edip yeniden tartın.');
+          return;
+        }
+        note = TartiKurallari.notBirlestir(_tartiNotParca.tarti, note);
       }
 
       // 12 May 2026 debug: hangi item'a not yazildi
@@ -3029,7 +3078,11 @@ class _AddItemModalState extends State<AddItemModal> {
           (e.response?.data is Map) &&
           ((e.response!.data as Map)['kilit'] == 'printed' ||
            (e.response!.data as Map)['kilit'] == 'combo');
-      if (_icerikKilidi) {
+      final bool _tartiKilidi = e is DioException && e.response?.statusCode == 400 &&
+          (e.response?.data is Map) && (e.response!.data as Map)['kilit'] == 'weigh';
+      if (_tartiKilidi) {
+        _showError('Tartılı ürünün miktarı/fiyatı değiştirilemez. Ürünü iptal edip yeniden tartın.');
+      } else if (_icerikKilidi) {
         final bool _printed = (e as DioException).response!.data['kilit'] == 'printed';
         _showError(_printed
             ? 'Yazdırılan ürünün içeriği düzeltilemez. Ürünü iptal ederek tekrar girebilirsiniz.'
@@ -4127,6 +4180,7 @@ class _AddItemModalState extends State<AddItemModal> {
   /// Otomatik mutfağa gönderme kaldırıldı — kullanıcı isteği üzerine.
   /// Yazdırma için garson açıkça "Mutfağa Gönder" butonuna basmalı.
   Future<void> _handleClose() async {
+    await _okutmaKuyrugunuBekle(); // 1.7.13: okutulan urunler eklenmeden ekran kapanmasin (bossa aninda gecer)
     if (mounted) widget.onClose();
   }
 
@@ -5509,6 +5563,7 @@ class _AddItemModalState extends State<AddItemModal> {
               child: TextField(
                 controller: _searchController,
                 onChanged: _onSearch,
+                onSubmitted: _aramaEnter, // 1.7.13: okuyucu arama kutusuna yazdiysa
                 style: const TextStyle(color: Colors.white, fontSize: 14),
                 decoration: InputDecoration(
                   hintText: 'Ürün ara...',
@@ -5520,6 +5575,12 @@ class _AddItemModalState extends State<AddItemModal> {
               ),
             ),
           ),
+          if (_barkodAlani) _barkodAlaniWidget(), // 1.7.13
+          if (_okutmaBekleyen > 0)
+            Padding(
+              padding: const EdgeInsets.only(left: 10),
+              child: Text('Ekleniyor… ($_okutmaBekleyen)', style: const TextStyle(color: Colors.white, fontSize: 12, fontWeight: FontWeight.w600)),
+            ),
           const SizedBox(width: 16),
           Padding(
             padding: const EdgeInsets.only(right: 4),
@@ -5553,6 +5614,12 @@ class _AddItemModalState extends State<AddItemModal> {
       ),
       child: Column(
         children: [
+          // 1.7.13: En Cok Tercih Edilenler (panelden; liste doluysa)
+          if (_favAktif)
+            Padding(
+              padding: const EdgeInsets.fromLTRB(6, 6, 6, 0),
+              child: _buildCategoryButton(theme, _TartiBarkod.favKategoriId, 'En Çok Tercih Edilenler', Icons.star, yatay: true),
+            ),
           // "Tümü" butonu - tam genişlik
           Padding(
             padding: const EdgeInsets.fromLTRB(6, 6, 6, 0),
@@ -5752,7 +5819,7 @@ class _AddItemModalState extends State<AddItemModal> {
                       if (widget.showProductImages && hasImage) const Spacer(),
                       if (!(widget.showProductImages && hasImage)) const SizedBox(height: 2),
                       Text(
-                        '${(product['restaurant_price'] != null && product['restaurant_price'] != 0) ? product['restaurant_price'] : product['price'] ?? 0} TL',
+                        _fiyatEtiketi(product), // 1.7.13: tartilida "1700 TL/Kg"; tartisizda ayni metin
                         style: TextStyle(color: theme.primaryColor, fontWeight: FontWeight.bold, fontSize: 13),
                       ),
                     ],

@@ -744,6 +744,13 @@ class ApiService {
     // ZATEN kabul edip panel_pos_ticket_items.extras'a yaziyor, getByTable geri donduruyor.
     // Urun adi TEMIZ kalir, secimler adisyon/fiste ALT SATIR olarak cikar (web deseni).
     List<Map<String, dynamic>>? extras,
+    // POS 1.7.13 TARTI — [weighAmount] alt birim miktari (gram). Verilirse: adet 1, [unitPrice] = satir
+    // tutari, [notes] = tarti notu. Cevrimici: sunucu fiyati ve notu KENDI hesaplar (web ile ayni).
+    // Cevrimdisi: kasa fiyati/notu yerel satira yazilir, senkronda sunucu yeniden hesaplamaz.
+    // Verilmezse bu fonksiyonun davranisi ve gonderdigi govde 1.7.12 ile AYNI.
+    int? weighAmount,
+    int? weighFactor,
+    bool? weighManual,
   }) async {
     // 6 Eki 2026 — SURUYOR KAYIT IZI: printKitchen, burada kaydi bitmemis urun varken fisi
     // basmasin diye (Green Chef 261006-2159: Bonfile 15 sn askida kaldi, fis 3 sn once basildi,
@@ -768,6 +775,8 @@ class ApiService {
           if (comboGroupName != null) 'combo_group_name': comboGroupName,
           if (comboPickName != null) 'combo_pick_name': comboPickName,
           if (extras != null && extras.isNotEmpty) 'extras': extras,
+          if (weighAmount != null) 'weigh_amount': weighAmount,
+          if (weighAmount != null) 'weigh_manual': weighManual == true,
         });
         if (response.data['success'] == true) {
           _logService.logAction('Urun eklendi (online)', details: {
@@ -782,6 +791,20 @@ class ApiService {
       } on DioException catch (e) {
         print('[API] Online addTicketItem basarisiz: ${e.message}');
         _logService.warning(LogType.action, 'Online urun ekleme basarisiz', details: {'ticket_id': ticketId, 'product_name': productName, 'error': e.message});
+        // POS 1.7.13 TARTI: sunucu tartili satiri BILEREK reddettiyse (400/403/409: elle giris kapali,
+        // sinir asimi, urun tartili degil...) cevrimdisi kuyruga DUSME — kasiyere sunucunun mesajini goster.
+        // Ag hatasi / zaman asimi / 5xx / 404 -> asagidaki cevrimdisi yol (bugunku davranis). Tartisiz
+        // kalemde bu dal HIC calismaz.
+        final sc = e.response?.statusCode;
+        if (weighAmount != null && (sc == 400 || sc == 403 || sc == 409)) {
+          final d = e.response?.data;
+          return {
+            'success': false,
+            'error': (d is Map && d['error'] != null) ? d['error'].toString() : 'Ürün eklenemedi',
+            if (d is Map && d['code'] != null) 'code': d['code'].toString(),
+            'status': sc,
+          };
+        }
       }
     }
 
@@ -825,6 +848,9 @@ class ApiService {
       comboGroupName: comboGroupName,
       comboPickName: comboPickName,
       extras: (extras != null && extras.isNotEmpty) ? jsonEncode(extras) : null,
+      weighAmount: weighAmount,
+      weighFactor: weighFactor,
+      weighManual: weighManual,
     );
 
     _logService.logAction('Urun eklendi (offline)', details: {

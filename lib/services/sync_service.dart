@@ -1367,6 +1367,11 @@ class SyncService {
           // 31 Tem 2026: POS coklu varyant secimleri (extras) cevrimdisi replay'de de gitsin.
           // Lokalde JSON METIN olarak saklanir; backend JSON dizi bekler -> coz.
           if (payload['extras'] != null) 'extras': _decodeExtras(payload['extras']),
+          // v25 TARTI: cevrimdisi tartili satir. Sunucu is_offline + weigh_amount gorunce fiyati YENIDEN
+          // HESAPLAMAZ (musteriye kesilen unit_price + not korunur). Tartisiz kalemde bu uc alan GITMEZ.
+          if (payload['weigh_amount'] != null) 'weigh_amount': payload['weigh_amount'],
+          if (payload['weigh_amount'] != null) 'weigh_factor': payload['weigh_factor'],
+          if (payload['weigh_amount'] != null) 'weigh_manual': payload['weigh_manual'] == true,
           'is_offline': true, // Offline sync - kapalı ticket'a da eklenebilir
         });
 

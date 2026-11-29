@@ -106,6 +106,73 @@ class LocalDbService {
     print('[LocalDb] v24 local_ticket_items split_parent_id/split_seq/split_parts eklendi');
   }
 
+  /// v25 gecisi (POS 1.7.13) — TARTILI URUN + BARKOD + ayar onbellegi.
+  ///  cached_products : barcode, is_weighable, weigh_unit_name, weigh_sub_name, weigh_factor, scale_plu, weigh_manual
+  ///  local_ticket_items : weigh_amount, weigh_factor, weigh_manual (NULL = tartisiz kalem; eski satirlarin hepsi NULL)
+  ///  cached_settings : bugune kadar tembel kuruluyordu; gocte de garanti edilir (cevrimdisi terazi/panel ayari).
+  /// v22/v24 ile ayni desen: idempotent, kolonlar dogrulanir; biri eklenemezse FIRLATIR -> sqflite
+  /// yukseltmeyi geri alir, surum 24'te kalir (veri kaybi yok). Hicbir satir/kolon silinmez, degismez.
+  static const Map<String, String> v25UrunKolonlari = {
+    'barcode': 'TEXT',
+    'is_weighable': 'INTEGER DEFAULT 0',
+    'weigh_unit_name': 'TEXT',
+    'weigh_sub_name': 'TEXT',
+    'weigh_factor': 'INTEGER',
+    'scale_plu': 'TEXT',
+    'weigh_manual': 'INTEGER DEFAULT 0',
+  };
+  static const List<String> v25KalemKolonlari = ['weigh_amount', 'weigh_factor', 'weigh_manual'];
+  static Future<void> migrasyonV25(DatabaseExecutor db) async {
+    for (final e in v25UrunKolonlari.entries) {
+      try {
+        await db.execute('ALTER TABLE cached_products ADD COLUMN ${e.key} ${e.value}');
+      } catch (err) {
+        print('[LocalDb] v25 adim zaten var (cached_products.${e.key}): $err');
+      }
+    }
+    for (final k in v25KalemKolonlari) {
+      try {
+        await db.execute('ALTER TABLE local_ticket_items ADD COLUMN $k INTEGER');
+      } catch (err) {
+        print('[LocalDb] v25 adim zaten var (local_ticket_items.$k): $err');
+      }
+    }
+    await db.execute('''
+      CREATE TABLE IF NOT EXISTS cached_settings (
+        key TEXT PRIMARY KEY,
+        value TEXT NOT NULL,
+        cached_at TEXT NOT NULL
+      )
+    ''');
+    final urun = (await db.rawQuery('PRAGMA table_info(cached_products)')).map((k) => (k['name'] ?? '').toString()).toSet();
+    for (final k in v25UrunKolonlari.keys) {
+      if (!urun.contains(k)) throw StateError('v25: cached_products.$k eklenemedi (surum 24 korunuyor)');
+    }
+    final kalem = (await db.rawQuery('PRAGMA table_info(local_ticket_items)')).map((k) => (k['name'] ?? '').toString()).toSet();
+    for (final k in v25KalemKolonlari) {
+      if (!kalem.contains(k)) throw StateError('v25: local_ticket_items.$k eklenemedi (surum 24 korunuyor)');
+    }
+    print('[LocalDb] v25 tarti/barkod kolonlari + cached_settings hazir');
+  }
+
+  /// Tartili urun alanlari: sunucu satiri (bool/sayi/metin) -> SQLite satiri. Alan yoksa NULL/0 = tartisiz.
+  static Map<String, dynamic> tartiUrunAlanlari(Map<String, dynamic> prod) {
+    final b = prod['barcode']?.toString().trim();
+    final plu = prod['scale_plu']?.toString().trim();
+    return {
+      'barcode': (b == null || b.isEmpty) ? null : b,
+      'is_weighable': skipBayragi(prod['is_weighable']),
+      'weigh_unit_name': prod['weigh_unit_name']?.toString(),
+      'weigh_sub_name': prod['weigh_sub_name']?.toString(),
+      'weigh_factor': splitTamSayi(prod['weigh_factor']),
+      'scale_plu': (plu == null || plu.isEmpty) ? null : plu,
+      'weigh_manual': skipBayragi(prod['weigh_manual']),
+    };
+  }
+
+  /// weigh_manual (kalem): null -> NULL (tartisiz / bilinmiyor), true/1 -> 1, digeri -> 0.
+  static int? tartiElleBayragi(dynamic v) => v == null ? null : skipBayragi(v);
+
   /// Sunucudan gelen split_* alani int VEYA '187' gelebilir; bos/bozuk -> NULL (bolunmemis).
   static int? splitTamSayi(dynamic v) {
     if (v == null) return null;
@@ -215,7 +282,7 @@ class LocalDbService {
   Future<Database> _openDb(String path) async {
     return await openDatabase(
       path,
-      version: 24, // v24 (28 Eki 2026): local_ticket_items.split_parent_id/split_seq/split_parts (kalem bolme). v23 (12 Eki 2026): cached_products.hide_on_summary_receipt (salon ozet fisi). v22 (19 Eyl 2026): cached_products.skip_pos_print (cevrimdisi mutfak fisi online kolla parite)
+      version: 25, // v25 (POS 1.7.13): tarti/barkod kolonlari + cached_settings. v24 (28 Eki 2026): local_ticket_items.split_parent_id/split_seq/split_parts (kalem bolme). v23 (12 Eki 2026): cached_products.hide_on_summary_receipt (salon ozet fisi). v22 (19 Eyl 2026): cached_products.skip_pos_print (cevrimdisi mutfak fisi online kolla parite)
       onCreate: _onCreate,
       onUpgrade: _onUpgrade,
       // Sahada: sync_service + print_queue_service + tables_screen aynı anda
@@ -565,6 +632,22 @@ class LocalDbService {
         hide_from_tracking INTEGER DEFAULT 0,
         skip_pos_print INTEGER DEFAULT 0,
         hide_on_summary_receipt INTEGER DEFAULT 0,
+        cached_at TEXT NOT NULL,
+        barcode TEXT,
+        is_weighable INTEGER DEFAULT 0,
+        weigh_unit_name TEXT,
+        weigh_sub_name TEXT,
+        weigh_factor INTEGER,
+        scale_plu TEXT,
+        weigh_manual INTEGER DEFAULT 0
+      )
+    ''');
+
+    // v25: ayar onbellegi (terazi ayari, panel POS varsayilanlari, favoriler) — cevrimdisi okunur
+    await db.execute('''
+      CREATE TABLE IF NOT EXISTS cached_settings (
+        key TEXT PRIMARY KEY,
+        value TEXT NOT NULL,
         cached_at TEXT NOT NULL
       )
     ''');
@@ -703,6 +786,9 @@ class LocalDbService {
         split_parent_id INTEGER,
         split_seq INTEGER,
         split_parts INTEGER,
+        weigh_amount INTEGER,
+        weigh_factor INTEGER,
+        weigh_manual INTEGER,
         FOREIGN KEY (local_ticket_id) REFERENCES local_tickets(local_id)
       )
     ''');
@@ -1144,6 +1230,10 @@ class LocalDbService {
     if (oldVersion < 24) {
       await migrasyonV24(db);
     }
+    // v25 (POS 1.7.13): tartili urun + barkod + ayar onbellegi.
+    if (oldVersion < 25) {
+      await migrasyonV25(db);
+    }
 
     // v11 (7 Tem 2026): offline-parity — masa detayi + masa takip ekrani canliyla birebir olsun.
     // local_tickets: garson/salon adi. local_ticket_items: ekleyen/teslim eden garson, porsiyon,
@@ -1340,6 +1430,8 @@ class LocalDbService {
           'hide_from_tracking': (prod['hide_from_tracking'] == true || prod['hide_from_tracking'] == 1) ? 1 : 0,
           // v23 (12 Eki 2026): kategori "Salon Ozet Fisinde Gosterme". Backend dondurmese 0 -> basilir.
           'hide_on_summary_receipt': skipBayragi(prod['hide_on_summary_receipt']),
+          // v25: tarti + barkod. Sunucu gondermezse NULL/0 = tartisiz, barkodsuz (bugunku davranis).
+          ...tartiUrunAlanlari(prod),
           'cached_at': now,
         });
       }
@@ -2179,9 +2271,15 @@ class LocalDbService {
     String? comboPickName,
     String? extras,
     bool autoDelivered = false, // 8 Eyl 2026 HIZLI SATIS
+    int? weighAmount, // v25 TARTI: alt birim miktari (verilmezse tartisiz — satir ve kuyruk bugunkuyle AYNI)
+    int? weighFactor,
+    bool? weighManual,
   }) async {
     final localId = await addTicketItem(
       autoDelivered: autoDelivered,
+      weighAmount: weighAmount,
+      weighFactor: weighFactor,
+      weighManual: weighManual,
       localTicketId: localTicketId,
       productId: productId,
       productName: productName,
@@ -2213,6 +2311,9 @@ class LocalDbService {
     String? comboGroupName,
     String? comboPickName,
     bool autoDelivered = false, // 8 Eyl 2026 HIZLI SATIS: kalem teslim edilmis dogar (masa takipte bekleyen gorunmez)
+    int? weighAmount, // v25 TARTI (yalniz doluysa satira ve kuyruga yazilir)
+    int? weighFactor,
+    bool? weighManual,
   }) async {
     final db = await database;
     final now = DateTime.now().toIso8601String();
@@ -2250,6 +2351,9 @@ class LocalDbService {
       'combo_group_id': comboGroupId,
       'combo_group_name': comboGroupName,
       'combo_pick_name': comboPickName,
+      if (weighAmount != null) 'weigh_amount': weighAmount,
+      if (weighAmount != null) 'weigh_factor': weighFactor,
+      if (weighAmount != null) 'weigh_manual': weighManual == true ? 1 : 0,
     });
 
     // Ticket'ın sync_id'sini al (bağımlılık için)
@@ -2279,6 +2383,10 @@ class LocalDbService {
         // 31 Tem 2026: coklu varyant secimleri cevrimdisi eklemede de korunsun; internet
         // gelince sync ayni yapiyi backend'e gonderir (yoksa alt satirlar kaybolurdu).
         if (extras != null && extras.isNotEmpty) 'extras': extras,
+        // v25 TARTI: cevrimdisi tartili satir — sunucu fiyati YENIDEN HESAPLAMAZ (musteriye kesilen korunur).
+        if (weighAmount != null) 'weigh_amount': weighAmount,
+        if (weighAmount != null) 'weigh_factor': weighFactor,
+        if (weighAmount != null) 'weigh_manual': weighManual == true,
       },
       description: 'Masa $tableNumber: $productName x$quantity eklendi',
       dependsOnSyncId: dependsOn,
@@ -3007,6 +3115,10 @@ class LocalDbService {
             'added_by': (it['waiter_id'] as num?)?.toInt(), // backend item alan adi waiter_id
             'added_by_name': it['added_by_name']?.toString(),
             'skip_pos_print': (it['skip_pos_print'] == true || it['skip_pos_print'] == 1) ? 1 : 0,
+            // v25 TARTI: sunucu dondurmezse NULL (tartisiz). Tartili kalemde adet/fiyat kilidi buna bakar.
+            'weigh_amount': splitTamSayi(it['weigh_amount']),
+            'weigh_factor': splitTamSayi(it['weigh_factor']),
+            'weigh_manual': tartiElleBayragi(it['weigh_manual']),
             // v20 IKRAM: backend is_ikram/ikram_reason dondurunce mirror'a tasi -> internet
             // koparsa offline gorunum + kapanis tutari dogru kalir. Esnek guard (bool/int/str).
             'is_ikram': (it['is_ikram'] == true || it['is_ikram'] == 1 || it['is_ikram'] == '1') ? 1 : 0,
@@ -3178,11 +3290,27 @@ class LocalDbService {
         'cached_settings',
         {
           'key': entry.key,
-          'value': entry.value?.toString() ?? '',
+          // v25: nesne/liste (scale_barcode, pos_defaults, favorites) JSON yazilir; skalerler bugunku gibi.
+          'value': (entry.value is Map || entry.value is List) ? jsonEncode(entry.value) : (entry.value?.toString() ?? ''),
           'cached_at': now,
         },
         conflictAlgorithm: ConflictAlgorithm.replace,
       );
+    }
+  }
+
+  /// v25: JSON yazilmis tek ayari (Map/List) oku. Yoksa / cozulemezse null (cagiran varsayilana duser).
+  Future<dynamic> getCachedSettingJson(String key) async {
+    try {
+      final db = await database;
+      final r = await db.query('cached_settings', columns: ['value'], where: 'key = ?', whereArgs: [key], limit: 1);
+      if (r.isEmpty) return null;
+      final v = (r.first['value'] ?? '').toString();
+      if (v.isEmpty) return null;
+      final d = jsonDecode(v);
+      return (d is Map || d is List) ? d : null;
+    } catch (_) {
+      return null;
     }
   }
 

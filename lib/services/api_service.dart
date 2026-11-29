@@ -767,7 +767,9 @@ class ApiService {
           'unit_price': unitPrice,
           'extras_amount': extrasAmount,
           'quantity': quantity,
-          if (notes != null) 'notes': notes,
+          // 1.7.13 TARTI: cevrimici tartili eklemede tarti notunu SUNUCU uretir; kasanin urettigi not gonderilirse
+          // not ciftlenirdi. [notes] yalniz cevrimdisi yerel satir + kuyrukta kullanilir.
+          if (notes != null && weighAmount == null) 'notes': notes,
           if (portion != null) 'portion': portion,
           if (waiterId != null) 'waiter_id': waiterId,
           if (clientTempId != null) 'client_temp_id': clientTempId,

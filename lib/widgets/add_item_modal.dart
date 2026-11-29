@@ -132,6 +132,13 @@ class _AddItemModalState extends State<AddItemModal> {
   static bool _favIlkAcilisYapildi = false; // uygulama acilisindan sonraki ilk satis ekrani
   late final bool Function(KeyEvent) _barkodTusIsleyici = _barkodTus;
   void _yenile(VoidCallback f) => setState(f); // part dosyasi icin
+  // 1.7.13 gorunum: son eklenen satir ~1 sn hafif vurguyla gelir (kasiyer eklendigini gorsun). Yalniz gorsel.
+  int? _vurguId;
+  int _vurguSayac = 0;
+  void _vurgula(int id) {
+    _vurguId = id;
+    _vurguSayac++;
+  }
 
   int? _safeInt(dynamic value) {
     if (value == null) return null;
@@ -2529,6 +2536,7 @@ class _AddItemModalState extends State<AddItemModal> {
         // asagida secimi korur. Kural saf ve testli: PosOtoSecim.eklemede.
         _selectedItemId = PosOtoSecim.eklemede(
             mevcut: _selectedItemId, tempId: tempId, secilsin: selectItem);
+        _vurgula(tempId);
       });
 
       double basePrice = 0;
@@ -2581,6 +2589,7 @@ class _AddItemModalState extends State<AddItemModal> {
           // 3 Agu 2026: gecici id seciliyken sync olursa secim KAYBOLMAZ (PosOtoSecim, testli)
           _selectedItemId = PosOtoSecim.syncSonrasi(
               mevcut: _selectedItemId, tempId: tempId, realId: rid);
+          if (_vurguId == tempId) _vurguId = rid; // vurgu gecici kimlikten gercek kimlige tasinir (animasyon surer)
         });
       }).catchError((e) {
         _showError('Sunucu hatasi: $e');
@@ -5800,13 +5809,44 @@ class _AddItemModalState extends State<AddItemModal> {
   Widget _buildProductCard(Map<String, dynamic> product, ThemeProvider theme) {
     final isOutOfStock = product['is_out_of_stock'] == 1 || product['is_out_of_stock'] == true;
     final hasImage = product['image'] != null && product['image'].toString().isNotEmpty;
+    // 1.7.13 gorunum: daha okunakli ad/fiyat, gorselsiz kartta bas harf dairesi (kategori renginde),
+    // tartili urunde terazi, seceneklide isaret; tukenen urun soluk + gri (kirmizi serit yok).
+    final gorselli = widget.showProductImages && hasImage;
+    final renk = _kategoriRengi(product['category_id']);
+    final tartili = TartiKurallari.gerekli(product);
+    final secenekli = !tartili && (product['variants'] is List) && (product['variants'] as List).isNotEmpty;
+    final ad = product['name']?.toString() ?? '';
+    final basHarf = ad.trim().isEmpty ? '?' : ad.trim().characters.first.toUpperCase();
+
+    final metin = Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      mainAxisAlignment: gorselli ? MainAxisAlignment.start : MainAxisAlignment.center,
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        Text(
+          ad,
+          maxLines: 2,
+          overflow: TextOverflow.ellipsis,
+          style: TextStyle(fontWeight: FontWeight.w600, fontSize: 13, height: 1.15,
+              color: isOutOfStock ? Colors.grey[600] : const Color(0xFF1f2937)),
+        ),
+        if (gorselli) const Spacer(),
+        if (!gorselli) const SizedBox(height: 3),
+        Text(
+          isOutOfStock ? 'Tükendi' : _fiyatEtiketi(product), // tartilida "1700 TL/Kg"
+          maxLines: 1,
+          overflow: TextOverflow.ellipsis,
+          style: TextStyle(color: isOutOfStock ? Colors.grey[600] : theme.primaryColor, fontWeight: FontWeight.bold, fontSize: 15),
+        ),
+      ],
+    );
 
     return Opacity(
-      opacity: isOutOfStock ? 0.5 : 1.0,
+      opacity: isOutOfStock ? 0.55 : 1.0,
       child: Material(
-        color: Colors.white,
+        color: isOutOfStock ? Colors.grey[100] : Colors.white,
         borderRadius: BorderRadius.circular(10),
-        elevation: 1.5,
+        elevation: isOutOfStock ? 0 : 1.5,
         shadowColor: Colors.black26,
         child: InkWell(
           onTap: isOutOfStock ? null : () => _addProductDirectly(product),
@@ -5818,53 +5858,63 @@ class _AddItemModalState extends State<AddItemModal> {
               borderRadius: BorderRadius.circular(10),
               border: Border.all(color: Colors.grey[200]!),
             ),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.stretch,
+            child: Stack(
               children: [
-              // Gorsel sadece varsa goster, yoksa hic yer kaplamasin
-              if (widget.showProductImages && hasImage)
-                Expanded(
-                  flex: 3,
-                  child: ClipRRect(
-                    borderRadius: const BorderRadius.only(topLeft: Radius.circular(10), topRight: Radius.circular(10)),
-                    child: _buildProductImage(product),
-                  ),
+                Positioned.fill(
+                  child: gorselli
+                      ? Column(
+                          crossAxisAlignment: CrossAxisAlignment.stretch,
+                          children: [
+                            Expanded(
+                              flex: 3,
+                              child: ClipRRect(
+                                borderRadius: const BorderRadius.only(topLeft: Radius.circular(10), topRight: Radius.circular(10)),
+                                child: _buildProductImage(product),
+                              ),
+                            ),
+                            Expanded(flex: 2, child: Padding(padding: const EdgeInsets.all(6), child: metin)),
+                          ],
+                        )
+                      : Padding(
+                          padding: const EdgeInsets.fromLTRB(8, 6, 6, 6),
+                          child: Row(
+                            children: [
+                              Container(
+                                width: 34,
+                                height: 34,
+                                alignment: Alignment.center,
+                                decoration: BoxDecoration(
+                                  color: (isOutOfStock ? Colors.grey : renk).withOpacity(0.14),
+                                  shape: BoxShape.circle,
+                                ),
+                                child: Text(basHarf,
+                                    style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold, color: isOutOfStock ? Colors.grey[600] : renk)),
+                              ),
+                              const SizedBox(width: 8),
+                              Expanded(child: metin),
+                            ],
+                          ),
+                        ),
                 ),
-              Expanded(
-                flex: (widget.showProductImages && hasImage) ? 2 : 1,
-                child: Padding(
-                  padding: const EdgeInsets.all(6),
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    mainAxisAlignment: (widget.showProductImages && hasImage) ? MainAxisAlignment.start : MainAxisAlignment.center,
-                    children: [
-                      Text(
-                        product['name']?.toString() ?? '',
-                        maxLines: 2,
-                        overflow: TextOverflow.ellipsis,
-                        style: const TextStyle(fontWeight: FontWeight.w600, fontSize: 11, color: Color(0xFF1f2937)),
+                if (tartili || secenekli)
+                  Positioned(
+                    top: 4,
+                    right: 4,
+                    child: Container(
+                      padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 2),
+                      decoration: BoxDecoration(
+                        color: tartili ? const Color(0xFF2563EB) : const Color(0xFF7C3AED),
+                        borderRadius: BorderRadius.circular(999),
                       ),
-                      if (widget.showProductImages && hasImage) const Spacer(),
-                      if (!(widget.showProductImages && hasImage)) const SizedBox(height: 2),
-                      Text(
-                        _fiyatEtiketi(product), // 1.7.13: tartilida "1700 TL/Kg"; tartisizda ayni metin
-                        style: TextStyle(color: theme.primaryColor, fontWeight: FontWeight.bold, fontSize: 13),
-                      ),
-                    ],
+                      child: Row(mainAxisSize: MainAxisSize.min, children: [
+                        Icon(tartili ? Icons.scale : Icons.tune, size: 11, color: Colors.white),
+                        if (!tartili) ...[
+                          const SizedBox(width: 3),
+                          const Text('seçenekli', style: TextStyle(color: Colors.white, fontSize: 9.5, fontWeight: FontWeight.bold)),
+                        ],
+                      ]),
+                    ),
                   ),
-                ),
-              ),
-              if (isOutOfStock)
-                Container(
-                  padding: const EdgeInsets.symmetric(vertical: 3),
-                  decoration: const BoxDecoration(
-                    color: Colors.red,
-                    borderRadius: BorderRadius.only(bottomLeft: Radius.circular(10), bottomRight: Radius.circular(10)),
-                  ),
-                  child: const Center(
-                    child: Text('Tukendi', style: TextStyle(color: Colors.white, fontSize: 10, fontWeight: FontWeight.bold)),
-                  ),
-                ),
               ],
             ),
           ),
@@ -6853,8 +6903,16 @@ class _AddItemModalState extends State<AddItemModal> {
       _grupBilgi = const {'grupluMu': false};
     }
 
+    // 1.7.13 TARTILI: gramaj satirin kendisinde belirgin (mavi rozet); notta yalniz kullanicinin serbest notu kalir.
+    final tartili = _tartiliKalem(item);
+    final tartiMiktar = tartili
+        ? '${TartiKurallari.miktarMetni(TartiKurallari.tamSayi(item['weigh_amount']) ?? 0, (TartiKurallari.tamSayi(item['weigh_factor']) ?? 1) <= 0 ? 1 : (TartiKurallari.tamSayi(item['weigh_factor']) ?? 1))} ${_tartiBirimi(item)}'.trim()
+        : '';
+    final gorunenNot = tartili ? TartiKurallari.notAyir(notes).serbest : (notes ?? '');
+    final vurgulu = _vurguId != null && _safeInt(item['id']) == _vurguId;
+
     // 22 May 2026: Dokunmatik POS — GestureDetector → InkWell (ripple)
-    return Material(
+    final satir = Material(
       color: isPaid
           ? Colors.green[50]
           : (isSelected ? theme.primaryColor.withOpacity(0.08) : Colors.transparent),
@@ -6950,10 +7008,17 @@ class _AddItemModalState extends State<AddItemModal> {
                         ),
                       ]),
                     ),
-                  if (notes != null && notes.isNotEmpty)
+                  if (tartili)
+                    Padding(
+                      padding: const EdgeInsets.only(top: 3),
+                      child: Row(mainAxisSize: MainAxisSize.min, children: [
+                        _rozet(tartiMiktar.isEmpty ? 'TARTILI' : tartiMiktar, const Color(0xFF2563EB), ikon: Icons.scale),
+                      ]),
+                    ),
+                  if (gorunenNot.isNotEmpty)
                     Padding(
                       padding: const EdgeInsets.only(top: 1),
-                      child: Text(notes, style: TextStyle(fontSize: 12.5, color: Colors.grey[600], fontStyle: FontStyle.italic)),
+                      child: Text(gorunenNot, style: TextStyle(fontSize: 12.5, color: Colors.grey[600], fontStyle: FontStyle.italic)),
                     ),
                   // 31 Tem 2026 — POS VARYANT COKLU SECIM: secimler urun adinin ALTINDA
                   // satir satir (web deseni). Urun adi TEMIZ kalir. extras yoksa (combo'suz,
@@ -6989,17 +7054,9 @@ class _AddItemModalState extends State<AddItemModal> {
                     Padding(
                       padding: const EdgeInsets.only(top: 4),
                       child: Row(children: [
-                        Container(
-                          padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
-                          decoration: BoxDecoration(
-                            color: const Color(0xFFEA580C),
-                            borderRadius: BorderRadius.circular(4),
-                          ),
-                          child: Text(
-                            ZayiKurallari.kalemZayiMi(item) ? 'ZAYİ' : 'İKRAM',
-                            style: const TextStyle(color: Colors.white, fontSize: 11, fontWeight: FontWeight.bold),
-                          ),
-                        ),
+                        ZayiKurallari.kalemZayiMi(item)
+                            ? _rozet('ZAYİ', const Color(0xFFB91C1C), ikon: Icons.delete_sweep_rounded)
+                            : _rozet('İKRAM', const Color(0xFFEA580C), ikon: Icons.card_giftcard_rounded),
                         if (ikramReason.isNotEmpty) ...[
                           const SizedBox(width: 5),
                           Flexible(
@@ -7014,17 +7071,11 @@ class _AddItemModalState extends State<AddItemModal> {
                       ]),
                     ),
                   if (isPaid)
-                    Container(
-                      margin: const EdgeInsets.only(top: 4),
-                      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
-                      decoration: BoxDecoration(
-                        color: payMethod == 'CASH' ? Colors.green : Colors.blue,
-                        borderRadius: BorderRadius.circular(4),
-                      ),
-                      child: Text(
-                        payMethod == 'CASH' ? 'NAKİT' : 'KART',
-                        style: const TextStyle(color: Colors.white, fontSize: 11, fontWeight: FontWeight.bold),
-                      ),
+                    Padding(
+                      padding: const EdgeInsets.only(top: 4),
+                      child: Row(mainAxisSize: MainAxisSize.min, children: [
+                        _rozet(payMethod == 'CASH' ? 'NAKİT' : 'KART', payMethod == 'CASH' ? const Color(0xFF16A34A) : const Color(0xFF2563EB)),
+                      ]),
                     ),
                 ],
               ),
@@ -7050,39 +7101,29 @@ class _AddItemModalState extends State<AddItemModal> {
                 ),
                 const SizedBox(height: 2),
                 if (!isSkipPrint)
-                  Container(
-                    padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
-                    decoration: BoxDecoration(
-                      color: isPrinted ? const Color(0xFF059669) : const Color(0xFFDC2626),
-                      borderRadius: BorderRadius.circular(4),
-                    ),
-                    child: Row(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        Icon(
-                          isPrinted ? Icons.check_circle : Icons.error_outline,
-                          size: 10,
-                          color: Colors.white,
-                        ),
-                        const SizedBox(width: 3),
-                        Text(
-                          isPrinted ? 'YAZDIRILDI' : 'YAZDIRILMADI',
-                          style: const TextStyle(
-                            color: Colors.white,
-                            fontSize: 9,
-                            fontWeight: FontWeight.bold,
-                            letterSpacing: 0.3,
-                          ),
-                        ),
-                      ],
-                    ),
-                  ),
+                  // 1.7.13: tek tip rozet. Mutfaga giden yesil; henuz gitmeyen GRI (uyari degil, bekleyen durum).
+                  _rozet(isPrinted ? 'YAZDIRILDI' : 'YAZDIRILMADI',
+                      isPrinted ? const Color(0xFF059669) : const Color(0xFF6B7280),
+                      ikon: isPrinted ? Icons.check_circle : Icons.schedule, kucuk: true),
               ],
             ),
           ],
         ),
         ),
       ),
+    );
+    if (!vurgulu) return satir;
+    // Son eklenen satir: sari zemin ~1,2 sn icinde solar (anahtar sayaca bagli -> yeni eklemede yeniden baslar)
+    return TweenAnimationBuilder<double>(
+      key: ValueKey('vurgu$_vurguSayac'),
+      tween: Tween(begin: 1.0, end: 0.0),
+      duration: const Duration(milliseconds: 1200),
+      curve: Curves.easeOut,
+      builder: (ctx, v, child) => DecoratedBox(
+        decoration: BoxDecoration(color: const Color(0xFFFDE68A).withOpacity(0.55 * v)),
+        child: child,
+      ),
+      child: satir,
     );
   }
 

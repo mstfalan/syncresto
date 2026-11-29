@@ -333,6 +333,7 @@ extension _TartiBarkod on _AddItemModalState {
         'weigh_manual': elle,
       });
       _selectedItemId = PosOtoSecim.eklemede(mevcut: _selectedItemId, tempId: tempId, secilsin: true);
+      _vurgula(tempId);
     });
     Map<String, dynamic> yanit;
     try {
@@ -389,6 +390,7 @@ extension _TartiBarkod on _AddItemModalState {
       }
       if (realId != null && realId != 0) {
         _selectedItemId = PosOtoSecim.syncSonrasi(mevcut: _selectedItemId, tempId: tempId, realId: realId);
+        if (_vurguId == tempId) _vurguId = realId;
       }
     });
     final mik = '${TartiKurallari.miktarMetni(miktar, factor)} ${(product['weigh_unit_name'] ?? '').toString()}';
@@ -408,6 +410,48 @@ extension _TartiBarkod on _AddItemModalState {
         _filterProducts();
       }
     }).catchError((_) {});
+  }
+
+  // ---------- gorunum yardimcilari ----------
+  /// Tek tip rozet (IKRAM turuncu, ZAYI kirmizi, TARTILI mavi, mutfaga gitmeyen gri...).
+  Widget _rozet(String metin, Color renk, {IconData? ikon, bool kucuk = false}) {
+    return Container(
+      padding: EdgeInsets.symmetric(horizontal: kucuk ? 6 : 8, vertical: 2),
+      decoration: BoxDecoration(color: renk, borderRadius: BorderRadius.circular(999)),
+      child: Row(mainAxisSize: MainAxisSize.min, children: [
+        if (ikon != null) ...[
+          Icon(ikon, size: kucuk ? 10 : 12, color: Colors.white),
+          SizedBox(width: kucuk ? 3 : 4),
+        ],
+        Text(metin,
+            style: TextStyle(color: Colors.white, fontSize: kucuk ? 9 : 11, fontWeight: FontWeight.bold, letterSpacing: kucuk ? 0.3 : 0)),
+      ]),
+    );
+  }
+
+  static const List<Color> _kategoriPaleti = [
+    Color(0xFF2563EB), Color(0xFF16A34A), Color(0xFFEA580C), Color(0xFF7C3AED), Color(0xFFDB2777),
+    Color(0xFF0891B2), Color(0xFFCA8A04), Color(0xFFDC2626), Color(0xFF4F46E5), Color(0xFF059669),
+  ];
+
+  /// Kategoriye sabit bir renk (kimlikten turetilir; ayni kategori her zaman ayni renk).
+  Color _kategoriRengi(dynamic categoryId) {
+    final id = _safeInt(categoryId) ?? 0;
+    return _kategoriPaleti[id.abs() % _kategoriPaleti.length];
+  }
+
+  /// Tartili kalemin ana birim adi: once urun listesinden, yoksa nottaki tarti metninden ("0,780 Kg x ...").
+  String _tartiBirimi(Map<String, dynamic> item) {
+    final pid = _safeInt(item['product_id']);
+    for (final p in _products) {
+      if (_safeInt(p['id']) == pid) {
+        final b = (p['weigh_unit_name'] ?? '').toString();
+        if (b.isNotEmpty) return b;
+        break;
+      }
+    }
+    final m = RegExp(r'^[\d.,]+\s+(\S+)\s+x\s').firstMatch(TartiKurallari.notAyir(item['notes']?.toString()).tarti);
+    return m?.group(1) ?? '';
   }
 
   // ---------- tartili kalem kilidi / not ----------

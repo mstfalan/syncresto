@@ -155,6 +155,52 @@ class LocalDbService {
     print('[LocalDb] v25 tarti/barkod kolonlari + cached_settings hazir');
   }
 
+  /// v26 gecisi (POS 1.7.13) — ZAYI: local_ticket_items.ikram_type (NULL = ikram / tursuz; 'zayi'),
+  /// local_tickets.discount_percent (sunucu discount_breakdown.manual_percent aynasi; cevrimdisi zayide
+  /// yuzde indirimi yeniden hesaplamak icin; NULL = oran bilinmiyor), cached_zayi_reasons.
+  /// v25 ile ayni desen: idempotent, dogrulanir; eksikse FIRLATIR (surum 25 korunur). Satir silinmez/degismez.
+  static Future<void> migrasyonV26(DatabaseExecutor db) async {
+    try {
+      await db.execute('ALTER TABLE local_ticket_items ADD COLUMN ikram_type TEXT');
+    } catch (err) {
+      print('[LocalDb] v26 adim zaten var (local_ticket_items.ikram_type): $err');
+    }
+    try {
+      await db.execute('ALTER TABLE local_tickets ADD COLUMN discount_percent REAL');
+    } catch (err) {
+      print('[LocalDb] v26 adim zaten var (local_tickets.discount_percent): $err');
+    }
+    await db.execute('''
+      CREATE TABLE IF NOT EXISTS cached_zayi_reasons (
+        id INTEGER PRIMARY KEY,
+        reason TEXT NOT NULL,
+        sort_order INTEGER DEFAULT 0,
+        is_active INTEGER DEFAULT 1,
+        cached_at TEXT NOT NULL
+      )
+    ''');
+    final kalem = (await db.rawQuery('PRAGMA table_info(local_ticket_items)')).map((k) => (k['name'] ?? '').toString()).toSet();
+    if (!kalem.contains('ikram_type')) throw StateError('v26: local_ticket_items.ikram_type eklenemedi (surum 25 korunuyor)');
+    final adisyon = (await db.rawQuery('PRAGMA table_info(local_tickets)')).map((k) => (k['name'] ?? '').toString()).toSet();
+    if (!adisyon.contains('discount_percent')) throw StateError('v26: local_tickets.discount_percent eklenemedi (surum 25 korunuyor)');
+    print('[LocalDb] v26 zayi kolonlari + cached_zayi_reasons hazir');
+  }
+
+  /// Sunucu adisyonundaki yuzde indirim ORANI (discount_breakdown.manual_percent). Map ya da JSON metin; yoksa null.
+  static double? indirimOrani(dynamic breakdown) {
+    try {
+      dynamic b = breakdown;
+      if (b is String && b.trim().isNotEmpty) b = jsonDecode(b);
+      if (b is! Map) return null;
+      final v = b['manual_percent'];
+      if (v == null) return null;
+      final d = v is num ? v.toDouble() : double.tryParse(v.toString());
+      return (d == null || !d.isFinite || d <= 0) ? null : d;
+    } catch (_) {
+      return null;
+    }
+  }
+
   /// Tartili urun alanlari: sunucu satiri (bool/sayi/metin) -> SQLite satiri. Alan yoksa NULL/0 = tartisiz.
   static Map<String, dynamic> tartiUrunAlanlari(Map<String, dynamic> prod) {
     final b = prod['barcode']?.toString().trim();
@@ -282,7 +328,7 @@ class LocalDbService {
   Future<Database> _openDb(String path) async {
     return await openDatabase(
       path,
-      version: 25, // v25 (POS 1.7.13): tarti/barkod kolonlari + cached_settings. v24 (28 Eki 2026): local_ticket_items.split_parent_id/split_seq/split_parts (kalem bolme). v23 (12 Eki 2026): cached_products.hide_on_summary_receipt (salon ozet fisi). v22 (19 Eyl 2026): cached_products.skip_pos_print (cevrimdisi mutfak fisi online kolla parite)
+      version: 26, // v26 (POS 1.7.13): zayi (ikram_type, discount_percent, cached_zayi_reasons). v25 (POS 1.7.13): tarti/barkod kolonlari + cached_settings. v24 (28 Eki 2026): local_ticket_items.split_parent_id/split_seq/split_parts (kalem bolme). v23 (12 Eki 2026): cached_products.hide_on_summary_receipt (salon ozet fisi). v22 (19 Eyl 2026): cached_products.skip_pos_print (cevrimdisi mutfak fisi online kolla parite)
       onCreate: _onCreate,
       onUpgrade: _onUpgrade,
       // Sahada: sync_service + print_queue_service + tables_screen aynı anda
@@ -867,6 +913,8 @@ class LocalDbService {
         cached_at TEXT NOT NULL
       )
     ''');
+    // v26: zayi sebepleri + kolonlar (yeni kurulumda da ayni goc fonksiyonu; tablolar yukarida olusturuldu)
+    await migrasyonV26(db);
 
     // İndeksler
     await db.execute('CREATE INDEX idx_products_category ON cached_products(category_id)');
@@ -1233,6 +1281,10 @@ class LocalDbService {
     // v25 (POS 1.7.13): tartili urun + barkod + ayar onbellegi.
     if (oldVersion < 25) {
       await migrasyonV25(db);
+    }
+    // v26 (POS 1.7.13): zayi.
+    if (oldVersion < 26) {
+      await migrasyonV26(db);
     }
 
     // v11 (7 Tem 2026): offline-parity — masa detayi + masa takip ekrani canliyla birebir olsun.
@@ -1916,6 +1968,13 @@ class LocalDbService {
   Future<List<Map<String, dynamic>>> getCachedIkramReasons() =>
       _getReasonTable('cached_ikram_reasons');
 
+  // v26 ZAYI sebepleri (ikram sebepleriyle ayni kalip)
+  Future<void> cacheZayiReasons(List<Map<String, dynamic>> rows) =>
+      _cacheReasonTable('cached_zayi_reasons', rows);
+
+  Future<List<Map<String, dynamic>>> getCachedZayiReasons() =>
+      _getReasonTable('cached_zayi_reasons');
+
   /// IKRAM MIRROR (v20): online ikram isaretleme basarili olunca lokal mirror item'a
   /// is_ikram/ikram_reason yaz — sync_queue'ya KAYIT BIRAKMADAN (backend zaten guncel;
   /// kuyruk kaydi cift PUT atardi). Boylece internet hemen ardindan koparsa offline
@@ -1925,6 +1984,7 @@ class LocalDbService {
     int? localItemId,
     required bool isIkram,
     String? reason,
+    String tur = 'ikram', // v26: 'zayi' -> ikram_type = 'zayi' (para yolu ayni: is_ikram = 1)
   }) async {
     if (serverItemId == null && localItemId == null) return;
     final db = await database;
@@ -1932,6 +1992,7 @@ class LocalDbService {
       final data = <String, dynamic>{
         'is_ikram': isIkram ? 1 : 0,
         'ikram_reason': isIkram ? reason : null,
+        'ikram_type': isIkram ? tur : null,
       };
       int updated = 0;
       if (localItemId != null) {
@@ -3023,6 +3084,8 @@ class LocalDbService {
         'subtotal': _parseMoney(serverTicket['subtotal']),
         'discount_amount': _parseMoney(serverTicket['discount_amount']),
         'discount_type': serverTicket['discount_type']?.toString(),
+        // v26: yuzde indirim ORANI (cevrimdisi zayide indirimi yeniden hesaplamak icin). Yoksa NULL.
+        'discount_percent': indirimOrani(serverTicket['discount_breakdown']),
         'total': _parseMoney(serverTicket['total_amount'] ?? serverTicket['total']),
         'opened_at': serverTicket['opened_at']?.toString() ??
             serverTicket['created_at']?.toString() ?? now,
@@ -3123,6 +3186,7 @@ class LocalDbService {
             // koparsa offline gorunum + kapanis tutari dogru kalir. Esnek guard (bool/int/str).
             'is_ikram': (it['is_ikram'] == true || it['is_ikram'] == 1 || it['is_ikram'] == '1') ? 1 : 0,
             'ikram_reason': it['ikram_reason']?.toString(),
+            'ikram_type': it['ikram_type']?.toString(), // v26: 'zayi' | 'ikram' | NULL (eski sunucu / tursuz)
             // v24 KALEM BOLME (28 Eki 2026): sunucu authoritative; bolunmemis kalemde NULL yazilir.
             // Cevrimdisi mutfak fisi / masa takip parca satirini bu alanla suzer.
             'split_parent_id': splitTamSayi(it['split_parent_id']),
@@ -3157,6 +3221,7 @@ class LocalDbService {
                 DateTime.now().difference(ikramTouch) < _kDeliveryTouchTtl) {
               itemRow.remove('is_ikram');
               itemRow.remove('ikram_reason');
+              itemRow.remove('ikram_type');
             }
             await txn.update('local_ticket_items', itemRow,
                 where: 'local_id = ?', whereArgs: [exLocalId]);

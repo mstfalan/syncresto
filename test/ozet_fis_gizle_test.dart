@@ -94,7 +94,7 @@ void main() {
       final db = File('lib/services/local_db_service.dart').readAsStringSync();
       expect(db.contains('if (oldVersion < 23) {\n      await migrasyonV23(db);'), true);
       // 28 Eki 2026: v24 (kalem bölme) sürümü 24'e çıkardı; v23 adımı yerinde kalmalı.
-      expect(db.contains('version: 25,'), true); // v25 (1.7.13) ile guncellendi
+      expect(db.contains('version: 26,'), true); // v26 (1.7.13) ile guncellendi
       expect(db.contains('hide_on_summary_receipt INTEGER DEFAULT 0,\n        cached_at TEXT NOT NULL'), true);
     });
   });

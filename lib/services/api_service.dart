@@ -1391,6 +1391,82 @@ class ApiService {
     return IkramRules.aktifSebepler(cached);
   }
 
+  /// 1.7.13 ZAYI sebepleri (ikram sebepleriyle ayni kalip). Uc yoksa (eski sunucu) / hata -> onbellek; o da bossa
+  /// bos liste -> pencere "sebep tanimli degil" der, islem yapilamaz (guvenli taraf).
+  Future<List<Map<String, dynamic>>> getZayiReasons() async {
+    if (_connectivity.isOnline) {
+      try {
+        final response = await _dio.get('/api/pos/settings-extra/zayi-reasons');
+        final data = response.data;
+        final list = data is List
+            ? data
+            : (data is Map ? ((data['reasons'] as List?) ?? (data['data'] as List?) ?? []) : []);
+        final rows = list.whereType<Map>().map((e) => Map<String, dynamic>.from(e)).toList();
+        try {
+          await _localDb.cacheZayiReasons(rows);
+        } catch (_) {}
+        return IkramRules.aktifSebepler(rows);
+      } catch (e) {
+        print('[API] getZayiReasons hatası, cache fallback: $e');
+        return IkramRules.aktifSebepler(await _localDb.getCachedZayiReasons());
+      }
+    }
+    return IkramRules.aktifSebepler(await _localDb.getCachedZayiReasons());
+  }
+
+  /// 1.7.13 ZAYI — kalemi zayi isaretle / geri al. Ikramla ayni para yolu, AYRI uc + yetki + zorunlu sebep.
+  /// Bu surumde yalniz cevrimici (cevrimdisi zayi ayri adimda). 404 = sunucuda uc yok -> kuyruga DUSMEZ.
+  Future<Map<String, dynamic>> setItemZayi({
+    required int ticketId,
+    required int itemId,
+    String? zayiReason,
+    int? waiterId,
+    bool iptal = false,
+  }) async {
+    if (!_connectivity.isOnline) {
+      return {'success': false, 'offline': true, 'error': 'Zayi için internet bağlantısı gerekli'};
+    }
+    try {
+      final response = await _dio.put('/api/pos/tickets/$ticketId/items/$itemId/zayi', data: {
+        'zayi_reason': zayiReason,
+        if (waiterId != null) 'waiter_id': waiterId,
+        'iptal': iptal,
+      });
+      final data = response.data is Map
+          ? Map<String, dynamic>.from(response.data)
+          : <String, dynamic>{'success': true};
+      if (data['success'] != false) {
+        _logService.logAction(iptal ? 'Zayi geri alindi' : 'Zayi yapildi', details: {
+          'ticket_id': ticketId,
+          'item_id': itemId,
+          if (zayiReason != null && zayiReason.isNotEmpty) 'zayi_reason': zayiReason,
+        });
+        try {
+          final resolved = await _resolveLocalTicketAndItem(ticketId, itemId);
+          await _localDb.markItemIkramMirror(
+            serverItemId: resolved.itemServerId ?? itemId,
+            localItemId: resolved.itemLocalId,
+            isIkram: !iptal,
+            reason: zayiReason,
+            tur: 'zayi',
+          );
+        } catch (_) {}
+      }
+      return data;
+    } on DioException catch (e) {
+      final sc = e.response?.statusCode;
+      final msg = sc == 404
+          ? 'Sunucu güncel değil, zayi yapılamadı'
+          : (e.response?.data is Map
+              ? ((e.response!.data as Map)['error']?.toString() ?? e.message)
+              : e.message);
+      print('[API] setItemZayi hatasi: $msg');
+      _logService.error(LogType.error, 'Zayi isaretleme hatasi',
+          error: e, details: {'ticket_id': ticketId, 'item_id': itemId, 'iptal': iptal});
+      return {'success': false, 'error': msg};
+    }
+  }
+
   /// `ikram_reason_required` ayari — /api/pos/settings'ten (mevcut ayar akisi; yeni uc YOK).
   /// Online: taze settings cek + cache'le; hata/offline: cached_settings. Deger hic
   /// BILINMIYORSA ZORUNLU (IkramRules.sebepZorunluMu null -> true, guvenli taraf).

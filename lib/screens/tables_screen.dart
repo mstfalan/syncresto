@@ -14,7 +14,8 @@ import '../services/local_db_service.dart';
 import '../providers/theme_provider.dart';
 import 'pin_login_screen.dart';
 import 'initial_sync_screen.dart';
-import 'printer_settings_screen.dart';
+import 'ayarlar_screen.dart';
+import '../services/ayar_kaynagi.dart';
 import '../widgets/ticket_modal.dart';
 import '../widgets/add_item_modal.dart';
 import '../widgets/offline_data_modal.dart';
@@ -133,6 +134,10 @@ class _TablesScreenState extends State<TablesScreen> {
     super.initState();
     _loadVersion();
     _loadSettings();
+    // 1.7.13: panel varsayilani / kasaya ozel ayar modeli. Panel degeri gelince (push) gorseller ve
+    // Hizli Satis dugmesi ekranda guncellensin. Hata olursa ekran bugunku gibi calisir.
+    AyarKaynagi.instance.addListener(_ayarDegisti);
+    AyarKaynagi.instance.baslat().then((_) => _ayarDegisti()).catchError((_) {});
     _loadData();
     _startClock();
     _startAutoRefresh();
@@ -202,6 +207,10 @@ class _TablesScreenState extends State<TablesScreen> {
     }
   }
 
+  void _ayarDegisti() {
+    if (mounted) _loadSettings();
+  }
+
   Future<void> _loadSettings() async {
     final showImages = await widget.storageService.getShowProductImages();
     final quickSale = await widget.storageService.getQuickSaleEnabled(); // 8 Eyl: HIZLI SATIS ayari
@@ -215,6 +224,7 @@ class _TablesScreenState extends State<TablesScreen> {
 
   @override
   void dispose() {
+    AyarKaynagi.instance.removeListener(_ayarDegisti);
     _clockTimer?.cancel();
     _refreshTimer?.cancel();
     _licenseCheckTimer?.cancel();
@@ -1155,6 +1165,8 @@ class _TablesScreenState extends State<TablesScreen> {
               if (value == 'toggle_images') {
                 setState(() => _showProductImages = !_showProductImages);
                 await widget.storageService.setShowProductImages(_showProductImages);
+                // 1.7.13: kasada degistirildi -> "bu kasaya ozel" (panel varsayilani bunu ezmesin)
+                await AyarKaynagi.instance.kasaDegistir('show_images', _showProductImages);
               }
             },
             itemBuilder: (context) => [
@@ -1337,9 +1349,11 @@ class _TablesScreenState extends State<TablesScreen> {
     Navigator.push(
       context,
       MaterialPageRoute(
-        builder: (context) => PrinterSettingsScreen(
+        // 1.7.13: tek Ayarlar ekrani (Satis Ekrani · Fisler · Yazicilar · Cihaz ve Baglanti)
+        builder: (context) => AyarlarScreen(
           printerService: widget.printerService,
           apiService: widget.apiService, // Sunucudan yazıcı çekmek için
+          onOfflineVeriler: _openOfflineDataModal,
         ),
       ),
     ).then((_) {

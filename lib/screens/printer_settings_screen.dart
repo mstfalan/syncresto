@@ -10,10 +10,15 @@ class PrinterSettingsScreen extends StatefulWidget {
   final PrinterService printerService;
   final ApiService? apiService; // Opsiyonel - sunucudan yazıcı çekmek için
 
+  /// 1.7.13: true -> yeni Ayarlar ekraninin "Yazicilar" bolumu olarak GOMULU cizilir (Scaffold/AppBar yok,
+  /// "POS Davranisi" dugmeleri yok — onlar Ayarlar'in kendi bolumlerinde). Yazici kodu AYNI.
+  final bool gomulu;
+
   const PrinterSettingsScreen({
     super.key,
     required this.printerService,
     this.apiService,
+    this.gomulu = false,
   });
 
   @override
@@ -159,6 +164,7 @@ class _PrinterSettingsScreenState extends State<PrinterSettingsScreen> {
     // Mevcut yazıcıları al
     final configuredPrinters = widget.printerService.allPrinters;
 
+    if (widget.gomulu) return _gomuluGovde(configuredPrinters); // 1.7.13: Ayarlar > Yazicilar
     return Scaffold(
       appBar: AppBar(
         title: const Text('Ayarlar'),
@@ -262,8 +268,62 @@ class _PrinterSettingsScreenState extends State<PrinterSettingsScreen> {
     );
   }
 
+  /// 1.7.13 — GOMULU govde: AppBar'daki iki eylem dugme olarak ustte; "POS Davranisi" dugmeleri YOK
+  /// (Ayarlar'in Satis Ekrani / Fisler bolumlerinde). Yazici listesi, test, kaydet, ses: AYNI kod.
+  Widget _gomuluGovde(List<Map<String, dynamic>> configuredPrinters) {
+    final renk = Provider.of<ThemeProvider>(context, listen: false).primaryColor;
+    return SingleChildScrollView(
+      padding: const EdgeInsets.all(16),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Wrap(spacing: 10, runSpacing: 8, children: [
+            if (widget.apiService != null)
+              OutlinedButton.icon(
+                onPressed: _isLoadingFromServer ? null : _loadServerPrinters,
+                icon: _isLoadingFromServer
+                    ? const SizedBox(width: 18, height: 18, child: CircularProgressIndicator(strokeWidth: 2))
+                    : const Icon(Icons.cloud_download),
+                label: const Text('Sunucudan Yükle'),
+                style: OutlinedButton.styleFrom(foregroundColor: renk, side: BorderSide(color: renk), minimumSize: const Size(0, 44)),
+              ),
+            OutlinedButton.icon(
+              onPressed: _isScanning ? null : _scanPrinters,
+              icon: _isScanning
+                  ? const SizedBox(width: 18, height: 18, child: CircularProgressIndicator(strokeWidth: 2))
+                  : const Icon(Icons.wifi_find),
+              label: const Text('Ağda Tara'),
+              style: OutlinedButton.styleFrom(foregroundColor: renk, side: BorderSide(color: renk), minimumSize: const Size(0, 44)),
+            ),
+          ]),
+          const SizedBox(height: 16),
+          _buildPosBehaviorSection(yalnizYazdir: true),
+          const SizedBox(height: 16),
+          if (_serverPrinters.isNotEmpty) ...[
+            _buildServerPrintersSection(),
+            const SizedBox(height: 16),
+          ],
+          if (_discoveredPrinters.isNotEmpty) ...[
+            _buildDiscoveredPrintersSection(),
+            const SizedBox(height: 16),
+          ],
+          if (configuredPrinters.isNotEmpty) ...[
+            Padding(
+              padding: const EdgeInsets.symmetric(vertical: 8),
+              child: Text('Kayitli Yazicilar', style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold, color: Colors.grey[700])),
+            ),
+            ...configuredPrinters.map((printer) => _buildConfiguredPrinterCard(printer)),
+          ],
+          const SizedBox(height: 8),
+          _buildAddPrinterButton(),
+        ],
+      ),
+    );
+  }
+
   /// POS davranış ayarları — cihaz bazlı toggle'lar (varyant açılış davranışı vb).
-  Widget _buildPosBehaviorSection() {
+  /// [yalnizYazdir] (1.7.13, gomulu): dugmeler cizilmez, yalniz "Yazdir Butonu Yazicilari".
+  Widget _buildPosBehaviorSection({bool yalnizYazdir = false}) {
     return Card(
       margin: EdgeInsets.zero,
       child: Padding(
@@ -274,12 +334,13 @@ class _PrinterSettingsScreenState extends State<PrinterSettingsScreen> {
             Padding(
               padding: const EdgeInsets.only(top: 12, bottom: 4),
               child: Row(children: [
-                Icon(Icons.tune, size: 18, color: Colors.grey[700]),
+                Icon(yalnizYazdir ? Icons.print : Icons.tune, size: 18, color: Colors.grey[700]),
                 const SizedBox(width: 8),
-                Text('POS Davranışı',
+                Text(yalnizYazdir ? 'Yazdır Butonu' : 'POS Davranışı',
                     style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold, color: Colors.grey[700])),
               ]),
             ),
+            if (!yalnizYazdir) ...[
             SwitchListTile(
               contentPadding: EdgeInsets.zero,
               title: const Text('Ürüne tıklayınca varyant seçimi açılsın'),
@@ -360,6 +421,7 @@ class _PrinterSettingsScreenState extends State<PrinterSettingsScreen> {
               onChanged: _setQuickSaleEnabled,
             ),
             const Divider(height: 1),
+            ],
             // 24 Agu 2026 (P4): "Yazdir" butonu hedef yazicilari (coklu). Bos = bugunku (kasa) yol.
             Padding(
               padding: const EdgeInsets.only(top: 14, bottom: 2),

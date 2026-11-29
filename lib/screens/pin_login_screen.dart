@@ -19,7 +19,7 @@ import '../services/connectivity_service.dart';
 import '../providers/theme_provider.dart';
 import 'tables_screen.dart';
 import 'setup_screen.dart';
-import 'printer_settings_screen.dart';
+import 'ayarlar_screen.dart';
 
 class PinLoginScreen extends StatefulWidget {
   final StorageService storageService;
@@ -301,7 +301,21 @@ class _PinLoginScreenState extends State<PinLoginScreen>
   }
 
   // Sag ust dişli — hizli erisim menusu (LAN ayarlari / yazici testi / API key).
+  // 1.7.13: cark dogrudan TEK Ayarlar ekranini acar (LAN, API Key, yazicilar, fisler hepsi orada).
   void _openSettings() {
+    Navigator.push(context, MaterialPageRoute(
+      builder: (_) => AyarlarScreen(
+        printerService: widget.printerService,
+        baslangic: AyarBolumu.cihaz,
+        onLanSenkron: _openLanSettings,
+        onApiKeyDegistir: _changeApiKey,
+      ),
+    ));
+  }
+
+  // 1.7.12 ve oncesindeki alt menu (artik acilmiyor; geri donus icin duruyor)
+  // ignore: unused_element
+  void _openSettingsEski() {
     final theme = Provider.of<ThemeProvider>(context, listen: false);
     showModalBottomSheet(
       context: context,
@@ -335,8 +349,13 @@ class _PinLoginScreenState extends State<PinLoginScreen>
               title: const Text('Ayarlar'),
               onTap: () {
                 Navigator.pop(ctx);
+                // 1.7.13: tek Ayarlar ekrani
                 Navigator.push(context, MaterialPageRoute(
-                  builder: (_) => PrinterSettingsScreen(printerService: widget.printerService),
+                  builder: (_) => AyarlarScreen(
+                    printerService: widget.printerService,
+                    onLanSenkron: _openLanSettings,
+                    onApiKeyDegistir: _changeApiKey,
+                  ),
                 ));
               },
             ),

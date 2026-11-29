@@ -1,3 +1,4 @@
+import '../services/ayar_kaynagi.dart';
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 import '../services/api_service.dart';
@@ -95,6 +96,8 @@ class _SetupScreenState extends State<SetupScreen> {
 
         await widget.storageService.saveApiUrl(apiUrl);
         await widget.storageService.saveApiKey(apiKey, result['restaurant_name'] ?? 'POS');
+        // 1.7.13: yeni kurulum / isletme degisimi -> hicbir ayar "kasaya ozel" degil, panel varsayilani izlenir
+        await AyarKaynagi.yeniKurulum();
         final lanSecret = result['lan_tenant_secret'];
         if (lanSecret is String && lanSecret.isNotEmpty) {
           await widget.storageService.saveLanTenantSecret(lanSecret);

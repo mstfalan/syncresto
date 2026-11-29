@@ -8,6 +8,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 import '../services/api_service.dart';
 import '../services/quick_sale_rules.dart'; // 8 Eyl 2026: gizli hizli-satis masalari secicilerde gorunmez
 import '../services/ikram_rules.dart';
+import '../services/zayi_kurallari.dart'; // 1.7.13 ZAYI
 import '../services/kalem_bolme.dart'; // 28 Eki 2026: parcali odemede "Bol" (1 urun N parca) kurallari
 import '../services/printer_service.dart';
 import '../services/log_service.dart';
@@ -229,11 +230,12 @@ class _AddItemModalState extends State<AddItemModal> {
     // AMA para/mal kaybina yol acan yetkiler icin KABUL EDILEMEZ: yetki verisi eksik gelen
     // bir kasa bedava urun dagitabilir, fiyat degistirebilirdi.
     // ARTIK: asagidaki yetkiler ASLA varsayilan olarak ACILMAZ — veri yoksa REDDEDILIR.
-    const katiYetkiler = ['ikram', 'edit_prices'];
+    const katiYetkiler = ['ikram', 'zayi', 'edit_prices']; // 1.7.13: zayi de KATI (veri yoksa RED)
     if (raw is! Map) return !katiYetkiler.contains(permission);
     // 3 Agu 2026: ikram karari TEK KAYNAK IkramRules.yetkiVarMi (dogrudan testli).
     // Ayni katilik: Map degilse yukarida zaten RED; Map ise SADECE ikram==true kabul.
     if (permission == 'ikram') return IkramRules.yetkiVarMi(raw);
+    if (permission == 'zayi') return ZayiKurallari.yetkiVarMi(raw); // ikram yetkisi zayi yaptirmaz
     return raw[permission] == true;
   }
 
@@ -3724,7 +3726,8 @@ class _AddItemModalState extends State<AddItemModal> {
       print('[AddItemModal] _printTicket ticket: ${ticket != null}, items: ${ticket?['items']?.length}');
       if (ticket == null) return;
 
-      final ticketToPrint = Map<String, dynamic>.from(ticket);
+      // 1.7.13 ZAYI: zayi kalemi musteri fisinde BASILMAZ (zayi yoksa ayni nesne -> fis girdisi degismez)
+      final ticketToPrint = Map<String, dynamic>.from(ZayiKurallari.fisIcinSuz(Map<String, dynamic>.from(ticket)));
       final sectionName = widget.table?['section_name'] ?? '';
       final tableNumber = widget.table?['table_number'] ?? 'Masa ${widget.table?['id'] ?? ''}';
       ticketToPrint['table_name'] = '$sectionName - $tableNumber';
@@ -4245,7 +4248,7 @@ class _AddItemModalState extends State<AddItemModal> {
       if (ticket == null) return;
 
       await widget.printerService!.printClosingReceipt(
-        ticket: ticket,
+        ticket: ZayiKurallari.fisIcinSuz(Map<String, dynamic>.from(ticket)), // 1.7.13: zayi kalemi basilmaz
         table: widget.table ?? {},
         waiterName: widget.waiter?['name'] ?? '',
         paymentMethod: paymentMethod,
@@ -4334,13 +4337,18 @@ class _AddItemModalState extends State<AddItemModal> {
   // Yetki: _hasPermission('ikram') KATI (veri yoksa RED) — buton zaten pasif, burada
   // ikinci savunma hatti var. SADECE ONLINE (parcali odeme deseniyle ayni server-id sarti).
   // ==========================================================================
-  Future<void> _openIkramFlow({Future<void> Function()? sonrasindaYenile}) async {
-    if (!_hasPermission('ikram')) {
-      _showError('İkram yetkiniz bulunmamaktadır.');
+  // 1.7.13 ZAYI: ayni akis, tur = 'zayi' (ayri yetki, ayri sebep listesi, sebep HER ZAMAN zorunlu).
+  Future<void> _openZayiFlow({Future<void> Function()? sonrasindaYenile}) =>
+      _openIkramFlow(sonrasindaYenile: sonrasindaYenile, tur: 'zayi');
+
+  Future<void> _openIkramFlow({Future<void> Function()? sonrasindaYenile, String tur = 'ikram'}) async {
+    final zayi = tur == 'zayi';
+    if (!_hasPermission(zayi ? 'zayi' : 'ikram')) {
+      _showError(zayi ? 'Zayi yetkiniz bulunmamaktadır.' : 'İkram yetkiniz bulunmamaktadır.');
       return;
     }
     if (!widget.apiService.isOnline) {
-      _showError('İkram için internet bağlantısı gerekli.');
+      _showError(zayi ? 'Zayi için internet bağlantısı gerekli.' : 'İkram için internet bağlantısı gerekli.');
       return;
     }
 
@@ -4366,14 +4374,20 @@ class _AddItemModalState extends State<AddItemModal> {
     // Sebep listesi (cache'li) + zorunluluk ayari (bilinmiyorsa ZORUNLU — guvenli taraf).
     List<Map<String, dynamic>> sebepler = const [];
     bool sebepZorunlu = true;
-    try { sebepler = await widget.apiService.getIkramReasons(); } catch (_) {}
-    try { sebepZorunlu = await widget.apiService.isIkramReasonRequired(); } catch (_) {}
+    if (zayi) {
+      try { sebepler = await widget.apiService.getZayiReasons(); } catch (_) {}
+      sebepZorunlu = true;
+    } else {
+      try { sebepler = await widget.apiService.getIkramReasons(); } catch (_) {}
+      try { sebepZorunlu = await widget.apiService.isIkramReasonRequired(); } catch (_) {}
+    }
 
     if (!mounted) return;
     final degisti = await showDialog<bool>(
       context: context,
       barrierDismissible: false,
       builder: (ctx) => _IkramDialog(
+        tur: tur,
         items: activeItems,
         ticketId: serverTicketId!,
         waiterId: widget.waiterId,
@@ -5444,7 +5458,8 @@ class _AddItemModalState extends State<AddItemModal> {
   /// 3 Agu 2026 IKRAM: aktif kalemlerdeki ikram toplami (tahsilattan dusulecek miktar).
   /// Online'da backend close() ayni dusumu authoritative yapar; bu POS onizlemesi +
   /// offline kapanis tutaridir. is_ikram esnek guard (SQLite 0/1) IkramRules'ta.
-  double get _ikramTotal => IkramRules.ikramToplami(_ticketItems);
+  double get _ikramTotal => IkramRules.ikramToplami(_ticketItems); // toplam dusum: ikram + zayi
+  double get _zayiTotal => ZayiKurallari.zayiToplami(_ticketItems); // 1.7.13: yalniz gosterim kirilimi
 
   double get _ticketSubtotal {
     double total = 0;
@@ -5472,6 +5487,9 @@ class _AddItemModalState extends State<AddItemModal> {
     final cart = <Map<String, dynamic>>[];
     for (final item in _ticketItems) {
       if (item['status'] == 'cancelled') continue;
+      // 1.7.13: ikramli/zayi kalem combo sepetine GIRMEZ (sunucu close() ile ayni kural; aksi halde
+      // cevrimdisi kapanis tutari sunucudan farkli cikardi).
+      if (IkramRules.kalemIkramMi(item)) continue;
       cart.add(item);
     }
     // combo_enabled urunlerden productsById kur.
@@ -6028,11 +6046,21 @@ class _AddItemModalState extends State<AddItemModal> {
                   Row(
                     mainAxisAlignment: MainAxisAlignment.spaceBetween,
                     children: [
-                      Text('İkram', style: TextStyle(fontSize: 11, color: const Color(0xFFEA580C))),
-                      Text('-${_ikramTotal.toStringAsFixed(2)} TL',
+                      Text(_zayiTotal > 0 && (_ikramTotal - _zayiTotal) < 0.005 ? 'Zayi' : 'İkram', style: TextStyle(fontSize: 11, color: const Color(0xFFEA580C))),
+                      Text('-${((_zayiTotal > 0 && (_ikramTotal - _zayiTotal) < 0.005) ? _zayiTotal : (_ikramTotal - _zayiTotal)).toStringAsFixed(2)} TL',
                           style: const TextStyle(fontSize: 11, fontWeight: FontWeight.bold, color: Color(0xFFEA580C))),
                     ],
                   ),
+                  // 1.7.13 ZAYI: ikram da varsa zayi AYRI satir (TOPLAM formulu degismez; _ikramTotal ikisini de icerir)
+                  if (_zayiTotal > 0 && (_ikramTotal - _zayiTotal) >= 0.005)
+                    Row(
+                      mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                      children: [
+                        const Text('Zayi', style: TextStyle(fontSize: 11, color: Color(0xFFB91C1C))),
+                        Text('-${_zayiTotal.toStringAsFixed(2)} TL',
+                            style: const TextStyle(fontSize: 11, fontWeight: FontWeight.bold, color: Color(0xFFB91C1C))),
+                      ],
+                    ),
                   const SizedBox(height: 4),
                 ],
                 Row(
@@ -6100,6 +6128,14 @@ class _AddItemModalState extends State<AddItemModal> {
           label: 'İkram',
           color: const Color(0xFFEA580C),
           onTap: hasItems && widget.apiService.isOnline ? () => _openIkramFlow() : null,
+        ),
+      // 1.7.13 ZAYI: ikramin yaninda, AYRI yetki ('zayi'). Musteri odemez; raporda ayri satir; fiste basilmaz.
+      if (_hasPermission('zayi'))
+        _buildActionBtnVertical(
+          icon: Icons.delete_sweep_rounded,
+          label: 'Zayi',
+          color: const Color(0xFFB91C1C),
+          onTap: hasItems && widget.apiService.isOnline ? () => _openZayiFlow() : null,
         ),
     ];
 
@@ -6551,6 +6587,17 @@ class _AddItemModalState extends State<AddItemModal> {
                           onTap: (hasItems && _hasPermission('ikram') && widget.apiService.isOnline)
                               ? () => _openIkramFlow(sonrasindaYenile: ikramYenile)
                               : null)),
+                  // 1.7.13 ZAYI (yalniz yetkili garsonda cizilir)
+                  if (_hasPermission('zayi')) ...[
+                    const SizedBox(width: 10),
+                    Expanded(
+                        child: satir(ikon: Icons.delete_sweep_rounded, etiket: 'Zayi',
+                            altYazi: !widget.apiService.isOnline ? 'çevrimiçi gerekli' : 'kalem seç',
+                            renk: const Color(0xFFB91C1C),
+                            onTap: (hasItems && widget.apiService.isOnline)
+                                ? () => _openZayiFlow(sonrasindaYenile: ikramYenile)
+                                : null)),
+                  ],
                 ]),
               ),
             ]);
@@ -6583,7 +6630,7 @@ class _AddItemModalState extends State<AddItemModal> {
           final exAd = (ex is List)
               ? ex.map((e) => e is Map ? (e['name'] ?? '').toString() : e.toString()).join('|')
               : '';
-          final ik = IkramRules.kalemIkramMi(i) ? '1' : '0';
+          final ik = ZayiKurallari.kalemZayiMi(i) ? 'z' : (IkramRules.kalemIkramMi(i) ? '1' : '0'); // 1.7.13: zayi ayri satir
           return '$ad##$not##$exAd##ik$ik';
         }
 
@@ -6606,6 +6653,7 @@ class _AddItemModalState extends State<AddItemModal> {
               'adet': adet,
               'tutar': tutar,
               'ikram': IkramRules.kalemIkramMi(i),
+              'zayi': ZayiKurallari.kalemZayiMi(i),
             };
           }
         }
@@ -6696,8 +6744,8 @@ class _AddItemModalState extends State<AddItemModal> {
                                         color: const Color(0xFFEA580C),
                                         borderRadius: BorderRadius.circular(4),
                                       ),
-                                      child: const Text('İKRAM',
-                                          style: TextStyle(color: Colors.white, fontSize: 9.5,
+                                      child: Text(g['zayi'] == true ? 'ZAYİ' : 'İKRAM',
+                                          style: const TextStyle(color: Colors.white, fontSize: 9.5,
                                               fontWeight: FontWeight.bold)),
                                     ),
                                   ],
@@ -6947,9 +6995,9 @@ class _AddItemModalState extends State<AddItemModal> {
                             color: const Color(0xFFEA580C),
                             borderRadius: BorderRadius.circular(4),
                           ),
-                          child: const Text(
-                            'İKRAM',
-                            style: TextStyle(color: Colors.white, fontSize: 11, fontWeight: FontWeight.bold),
+                          child: Text(
+                            ZayiKurallari.kalemZayiMi(item) ? 'ZAYİ' : 'İKRAM',
+                            style: const TextStyle(color: Colors.white, fontSize: 11, fontWeight: FontWeight.bold),
                           ),
                         ),
                         if (ikramReason.isNotEmpty) ...[
@@ -8105,9 +8153,9 @@ class _PartialPaymentDialogState extends State<_PartialPaymentDialog> {
                     color: const Color(0xFFEA580C),
                     borderRadius: BorderRadius.circular(4),
                   ),
-                  child: const Text(
-                    'İKRAM',
-                    style: TextStyle(color: Colors.white, fontSize: 10, fontWeight: FontWeight.bold),
+                  child: Text(
+                    ZayiKurallari.kalemZayiMi(item) ? 'ZAYİ' : 'İKRAM',
+                    style: const TextStyle(color: Colors.white, fontSize: 10, fontWeight: FontWeight.bold),
                   ),
                 )
               else if (!isSelected)
@@ -8472,6 +8520,8 @@ class _BolDialogState extends State<_BolDialog> {
 /// "Tumunu Gor" gorunumune doner ve tazelenir. Geri alma: ikramli kalem sec -> Geri Al
 /// (iptal:true) -> rozet kalkar, tutar geri eklenir.
 class _IkramDialog extends StatefulWidget {
+  /// 1.7.13: 'ikram' (varsayilan) | 'zayi'. Zayide: ayri uc/sebep listesi, sebep zorunlu; pencere ayni.
+  final String tur;
   final List<dynamic> items;
   final int ticketId;
   final int? waiterId;
@@ -8482,6 +8532,7 @@ class _IkramDialog extends StatefulWidget {
   final VoidCallback onDone;
 
   const _IkramDialog({
+    this.tur = 'ikram',
     required this.items,
     required this.ticketId,
     required this.apiService,
@@ -8498,6 +8549,11 @@ class _IkramDialog extends StatefulWidget {
 
 class _IkramDialogState extends State<_IkramDialog> {
   static const _turuncu = Color(0xFFEA580C);
+  bool get _zayi => widget.tur == 'zayi';
+  String get _ad => _zayi ? 'Zayi' : 'İkram';
+  /// Kalem DIGER turle isaretli mi (ikram penceresinde zayi kalemi / zayi penceresinde ikram kalemi) -> kilitli.
+  bool _digerTur(Map<String, dynamic> item) =>
+      IkramRules.kalemIkramMi(item) && (ZayiKurallari.kalemZayiMi(item) != _zayi);
   late List<Map<String, dynamic>> _items;
   final Set<int> _selectedIds = {};
   bool _isProcessing = false; // async guard — cift tiklama kilidi
@@ -8518,6 +8574,7 @@ class _IkramDialogState extends State<_IkramDialog> {
   // 28 Eki 2026 BOL: bolunmus grup uyesi de KILITLI (sunucu ikrami 400 ile reddeder).
   bool _secilebilir(Map<String, dynamic> item) =>
       item['payment_status'] != 'paid' && // odenmis kalem backend'de zaten reddedilir
+      !_digerTur(item) && // 1.7.13: diger turle isaretli kalem bu pencereden degistirilemez (sunucu 409)
       !KalemBolme.grupUyesiMi(item);
 
   List<Map<String, dynamic>> get _secili =>
@@ -8581,16 +8638,16 @@ class _IkramDialogState extends State<_IkramDialog> {
                   mainAxisSize: MainAxisSize.min,
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
-                    Row(children: const [
-                      Icon(Icons.card_giftcard_rounded, color: _turuncu, size: 24),
-                      SizedBox(width: 8),
-                      Expanded(child: Text('İkram Sebebi',
-                          style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold))),
+                    Row(children: [
+                      Icon(_zayi ? Icons.delete_sweep_rounded : Icons.card_giftcard_rounded, color: _turuncu, size: 24),
+                      const SizedBox(width: 8),
+                      Expanded(child: Text('$_ad Sebebi',
+                          style: const TextStyle(fontSize: 16, fontWeight: FontWeight.bold))),
                     ]),
                     const SizedBox(height: 4),
                     Text(
                       widget.sebepZorunlu
-                          ? 'Lütfen ikram sebebini seçin (zorunlu)'
+                          ? (_zayi ? 'Lütfen zayi sebebini seçin (zorunlu)' : 'Lütfen ikram sebebini seçin (zorunlu)')
                           : 'İkram sebebi seçebilirsiniz (opsiyonel)',
                       style: TextStyle(color: Colors.grey[600], fontSize: 13),
                     ),
@@ -8653,14 +8710,14 @@ class _IkramDialogState extends State<_IkramDialog> {
                             Row(children: [
                               const Icon(Icons.info_outline_rounded, size: 18, color: Color(0xFFB45309)),
                               const SizedBox(width: 7),
-                              const Expanded(child: Text('Tanımlı ikram sebebi yok',
-                                  style: TextStyle(fontWeight: FontWeight.bold, fontSize: 13.5,
+                              Expanded(child: Text(_zayi ? 'Tanımlı zayi sebebi yok' : 'Tanımlı ikram sebebi yok',
+                                  style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 13.5,
                                       color: Color(0xFF92400E)))),
                             ]),
                             const SizedBox(height: 8),
                             Text(
                               widget.sebepZorunlu
-                                  ? 'İkram yapabilmek için önce sebep listesi tanımlanmalı.'
+                                  ? '$_ad yapabilmek için önce sebep listesi tanımlanmalı.'
                                   : 'Sebep listesi tanımlanmamış. Sebepsiz devam edebilirsiniz.',
                               style: const TextStyle(fontSize: 12.5, color: Color(0xFF78350F)),
                             ),
@@ -8672,10 +8729,10 @@ class _IkramDialogState extends State<_IkramDialog> {
                                 borderRadius: BorderRadius.circular(7),
                                 border: Border.all(color: const Color(0xFFFDE68A)),
                               ),
-                              child: const Text(
-                                'Panel → Mağaza Merkezi → İkram Sebepleri\n'
+                              child: Text(
+                                'Panel → Mağaza Merkezi → ${_zayi ? 'Zayi' : 'İkram'} Sebepleri\n'
                                 '→ "+ Yeni Sebep" ile ekleyin.',
-                                style: TextStyle(fontSize: 12, height: 1.45,
+                                style: const TextStyle(fontSize: 12, height: 1.45,
                                     fontWeight: FontWeight.w600, color: Color(0xFF92400E)),
                               ),
                             ),
@@ -8737,7 +8794,10 @@ class _IkramDialogState extends State<_IkramDialog> {
     String? ilkHata;
     try {
       for (final id in idler) {
-        final r = await widget.apiService.setItemIkram(
+        final r = _zayi
+            ? await widget.apiService.setItemZayi(
+                ticketId: widget.ticketId, itemId: id, zayiReason: sebep, waiterId: widget.waiterId, iptal: iptal)
+            : await widget.apiService.setItemIkram(
           ticketId: widget.ticketId,
           itemId: id,
           ikramReason: sebep,
@@ -8753,6 +8813,7 @@ class _IkramDialogState extends State<_IkramDialog> {
         if (idx >= 0) {
           _items[idx]['is_ikram'] = iptal ? 0 : 1;
           _items[idx]['ikram_reason'] = iptal ? null : sebep;
+          _items[idx]['ikram_type'] = iptal ? null : widget.tur;
         }
       }
     } finally {
@@ -8763,8 +8824,8 @@ class _IkramDialogState extends State<_IkramDialog> {
     if (basarili == 0) {
       ScaffoldMessenger.of(context).showSnackBar(SnackBar(
         content: Text(iptal
-            ? 'İkram geri alınamadı: ${ilkHata ?? ''}'
-            : 'İkram yapılamadı: ${ilkHata ?? ''}'),
+            ? '$_ad geri alınamadı: ${ilkHata ?? ''}'
+            : '$_ad yapılamadı: ${ilkHata ?? ''}'),
         backgroundColor: Colors.red,
       ));
       return;
@@ -8817,9 +8878,9 @@ class _IkramDialogState extends State<_IkramDialog> {
                 ),
                 child: Row(
                   children: [
-                    const Icon(Icons.card_giftcard_rounded, color: Colors.white, size: 22),
+                    Icon(_zayi ? Icons.delete_sweep_rounded : Icons.card_giftcard_rounded, color: Colors.white, size: 22),
                     const SizedBox(width: 10),
-                    const Text('İkram', style: TextStyle(color: Colors.white, fontSize: 18, fontWeight: FontWeight.bold)),
+                    Text(_ad, style: const TextStyle(color: Colors.white, fontSize: 18, fontWeight: FontWeight.bold)),
                     const Spacer(),
                     Material(
                       color: Colors.white.withOpacity(0.2),
@@ -8851,7 +8912,7 @@ class _IkramDialogState extends State<_IkramDialog> {
                           if (secilebilirler.isNotEmpty)
                             Padding(
                               padding: const EdgeInsets.only(bottom: 8),
-                              child: Text('İkram edilecek / geri alınacak kalemi seçin',
+                              child: Text(_zayi ? 'Zayi edilecek / geri alınacak kalemi seçin' : 'İkram edilecek / geri alınacak kalemi seçin',
                                   style: TextStyle(fontWeight: FontWeight.bold, color: Colors.grey[700])),
                             ),
                           ...secilebilirler.map((item) => _kalemSatiri(item, kilitli: false)),
@@ -8897,7 +8958,7 @@ class _IkramDialogState extends State<_IkramDialog> {
                                     Padding(
                                       padding: const EdgeInsets.only(top: 8),
                                       child: Text(
-                                        'İkramlı ve normal kalemleri aynı anda seçmeyin.',
+                                        _zayi ? 'Zayi ve normal kalemleri aynı anda seçmeyin.' : 'İkramlı ve normal kalemleri aynı anda seçmeyin.',
                                         style: TextStyle(color: Colors.red[700], fontSize: 12, fontWeight: FontWeight.w600),
                                       ),
                                     ),
@@ -8913,7 +8974,7 @@ class _IkramDialogState extends State<_IkramDialog> {
                                   width: double.infinity,
                                   child: _ikramBtn(
                                     icon: Icons.card_giftcard_rounded,
-                                    label: 'İkram Yap',
+                                    label: _zayi ? 'Zayi Yap' : 'İkram Yap',
                                     color: _turuncu,
                                     onTap: !_isProcessing && _seciliHepsiNormal ? _ikramYap : null,
                                   ),
@@ -8923,7 +8984,7 @@ class _IkramDialogState extends State<_IkramDialog> {
                                   width: double.infinity,
                                   child: _ikramBtn(
                                     icon: Icons.undo_rounded,
-                                    label: 'İkramı Geri Al',
+                                    label: _zayi ? 'Zayiyi Geri Al' : 'İkramı Geri Al',
                                     color: Colors.blueGrey,
                                     onTap: !_isProcessing && _seciliHepsiIkram ? _geriAl : null,
                                   ),
@@ -9031,8 +9092,8 @@ class _IkramDialogState extends State<_IkramDialog> {
                     color: _turuncu,
                     borderRadius: BorderRadius.circular(4),
                   ),
-                  child: const Text('İKRAM',
-                      style: TextStyle(color: Colors.white, fontSize: 10, fontWeight: FontWeight.bold)),
+                  child: Text(ZayiKurallari.kalemZayiMi(item) ? 'ZAYİ' : 'İKRAM',
+                      style: const TextStyle(color: Colors.white, fontSize: 10, fontWeight: FontWeight.bold)),
                 ),
               Text(
                 '${price.toStringAsFixed(2)} TL',

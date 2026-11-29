@@ -3,6 +3,7 @@ import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 import '../services/api_service.dart';
 import '../services/quick_sale_rules.dart'; // 8 Eyl 2026: gizli hizli-satis masalari secicide gorunmez
+import '../services/zayi_kurallari.dart';
 import '../services/printer_service.dart';
 import '../services/log_service.dart';
 import '../providers/theme_provider.dart';
@@ -554,7 +555,7 @@ class _TicketModalState extends State<TicketModal> {
       // Özet fiş yazdır
       print('[TicketModal] Ozet fis yazdiriliyor: $ip:$port, brand: $brandName');
       final success = await widget.printerService.printClosingReceipt(
-        ticket: _ticket!,
+        ticket: ZayiKurallari.fisIcinSuz(Map<String, dynamic>.from(_ticket!)), // 1.7.13: zayi kalemi basilmaz
         table: widget.table,
         waiterName: widget.waiter['name'] ?? 'Garson',
         paymentMethod: paymentMethod,
@@ -945,7 +946,7 @@ class _TicketModalState extends State<TicketModal> {
     final sectionName = widget.table['section_name'] ?? '';
     final tableNumber = widget.table['table_number'] ?? 'Masa ${widget.table['id']}';
 
-    final ticketToPrint = Map<String, dynamic>.from(_ticket!);
+    final ticketToPrint = Map<String, dynamic>.from(ZayiKurallari.fisIcinSuz(Map<String, dynamic>.from(_ticket!))); // 1.7.13: zayi kalemi basilmaz
     ticketToPrint['table_name'] = '$sectionName - $tableNumber';
     ticketToPrint['waiter_name'] = widget.waiter['name'];
 

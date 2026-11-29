@@ -48,6 +48,12 @@ class _TartiPenceresiState extends State<_TartiPenceresi> {
   ElleKip _kip = ElleKip.alt;
   String? _uyari; // okutma hatasi (kirmizi)
   bool _onayAcik = false;
+  bool _kapandi = false; // okuyucu cift okursa ikinci pop ALTTAKI satis ekranini kapatmasin
+  void _kapat(TartiSonuc? s) {
+    if (_kapandi || !mounted) return;
+    _kapandi = true;
+    Navigator.pop(context, s);
+  }
   // kutuya yazilan karakterlerin zamanlari: okuyucu mu insan mi (hepsi <= 50 ms arayla -> okuyucu)
   final List<int> _yazimZamanlari = [];
 
@@ -77,7 +83,7 @@ class _TartiPenceresiState extends State<_TartiPenceresi> {
 
   // Odak miktar kutusunda DEGILKEN gelen tuslar: okuyucu serisi tamponda toplanir.
   bool _tus(KeyEvent e) {
-    if (!mounted || _onayAcik) return false;
+    if (!mounted || _onayAcik || _kapandi) return false;
     if (e is! KeyDownEvent) return false;
     if (_odak.hasFocus) return false; // kutunun kendi akisi
     final k = e.logicalKey;
@@ -93,6 +99,7 @@ class _TartiPenceresiState extends State<_TartiPenceresi> {
   }
 
   void _okutuldu(String kod) {
+    if (_kapandi) return;
     final r = widget.coz(kod);
     final buId = u['id']?.toString();
     switch (r.tip) {
@@ -102,7 +109,7 @@ class _TartiPenceresiState extends State<_TartiPenceresi> {
           if (m < 1) {
             setState(() => _uyari = 'Etiketteki miktar geçersiz');
           } else {
-            Navigator.pop(context, TartiSonuc.miktar(m, elle: false));
+            _kapat(TartiSonuc.miktar(m, elle: false));
           }
         } else {
           setState(() => _uyari = 'Bu etiket ${r.urun?['name'] ?? ''} — beklenen: ${u['name'] ?? ''}');
@@ -112,11 +119,11 @@ class _TartiPenceresiState extends State<_TartiPenceresi> {
         if (r.urun?['id']?.toString() == buId) {
           setState(() => _uyari = 'Ürün barkodu okundu. Terazinin bastığı etiketi okutun.');
         } else {
-          Navigator.pop(context, TartiSonuc.baska(kod)); // baska urun: pencere kapanir, o urun islenir
+          _kapat(TartiSonuc.baska(kod)); // baska urun: pencere kapanir, o urun islenir
         }
         break;
       case BarkodTip.varyant:
-        Navigator.pop(context, TartiSonuc.baska(kod));
+        _kapat(TartiSonuc.baska(kod));
         break;
       case BarkodTip.teraziYok:
         setState(() => _uyari = 'Terazi kodu ${r.plu} hiçbir tartılı üründe yok');
@@ -130,6 +137,7 @@ class _TartiPenceresiState extends State<_TartiPenceresi> {
   ElleSonuc get _sonuc => TartiKurallari.elleCoz(_ctrl.text, _kip, _factor, _baz, altAd: _alt, anaAd: _ana);
 
   Future<void> _ekle() async {
+    if (_kapandi) return;
     final ham = _ctrl.text.trim();
     // Okuyucu kutuya yazdiysa OKUTMA say (elle miktar degil): hizli seri, uzun sayi ya da cozulebilen kod
     final hizli = _yazimZamanlari.length >= 3 &&
@@ -172,7 +180,7 @@ class _TartiPenceresiState extends State<_TartiPenceresi> {
       if (ok != true || !mounted) return;
     }
     if (!mounted) return;
-    Navigator.pop(context, TartiSonuc.miktar(r.miktar!, elle: true));
+    _kapat(TartiSonuc.miktar(r.miktar!, elle: true));
   }
 
   List<int> _araliklar() {
@@ -220,7 +228,7 @@ class _TartiPenceresiState extends State<_TartiPenceresi> {
                   child: Text(u['name']?.toString() ?? '',
                       maxLines: 2, overflow: TextOverflow.ellipsis, style: const TextStyle(fontSize: 18, fontWeight: FontWeight.bold)),
                 ),
-                IconButton(icon: const Icon(Icons.close), onPressed: () => Navigator.pop(context, null)),
+                IconButton(icon: const Icon(Icons.close), onPressed: () => _kapat(null)),
               ]),
               Text('1 $_ana = ₺${TartiKurallari.tl(_baz)}', style: TextStyle(fontSize: 13, color: Colors.grey[600])),
               const SizedBox(height: 14),
@@ -320,7 +328,7 @@ class _TartiPenceresiState extends State<_TartiPenceresi> {
               SizedBox(
                 height: 46,
                 child: OutlinedButton(
-                  onPressed: () => Navigator.pop(context, null),
+                  onPressed: () => _kapat(null),
                   style: OutlinedButton.styleFrom(
                     foregroundColor: Colors.grey[800],
                     side: BorderSide(color: Colors.grey[400]!),

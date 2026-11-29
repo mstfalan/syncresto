@@ -179,10 +179,11 @@ extension _TartiBarkod on _AddItemModalState {
   // ---------- okutma kuyrugu: art arda okutmalar SIRAYLA, hicbiri sessizce dusmez ----------
   void _okutmaEkle(String kod) {
     final tid = widget.ticketId;
+    final mesajci = ScaffoldMessenger.maybeOf(context); // ekran yeniden kurulsa da uyari gosterebilmek icin
     _okutmaBekleyen++;
     _okutmaKuyrugu = _okutmaKuyrugu.then((_) async {
       try {
-        await _okutmaIsle(kod, tid);
+        await _okutmaIsle(kod, tid, mesajci);
       } catch (e) {
         _showError('Eklenemedi, tekrar okutun: $kod');
         LogService().logAction('Barkod okutma hatasi', details: {'kod': kod, 'hata': e.toString()});
@@ -199,9 +200,18 @@ extension _TartiBarkod on _AddItemModalState {
     await _okutmaKuyrugu;
   }
 
-  Future<void> _okutmaIsle(String kod, int ticketIdAninda) async {
-    if (!mounted || widget.ticketId != ticketIdAninda) {
+  Future<void> _okutmaIsle(String kod, int ticketIdAninda, ScaffoldMessengerState? mesajci) async {
+    // Ekran degistiyse (hizli satista yeni adisyon, kapanis) okutma YENI adisyona EKLENMEZ; kasiyere soylenir.
+    void eklenmedi() {
       LogService().logAction('Okutma eklenmedi (ekran degisti)', details: {'kod': kod});
+      try {
+        mesajci?.showSnackBar(SnackBar(
+            content: Text('Okutma eklenmedi (ekran değişti), tekrar okutun: $kod'), backgroundColor: Colors.red));
+      } catch (_) {}
+    }
+
+    if (!mounted || widget.ticketId != ticketIdAninda) {
+      eklenmedi();
       return;
     }
     // onceki eklemenin kaydi bitsin (en cok 8 sn)
@@ -210,7 +220,11 @@ extension _TartiBarkod on _AddItemModalState {
       await Future.delayed(const Duration(milliseconds: 60));
       bekleme += 60;
     }
-    if (!mounted) return;
+    // beklerken ekran kapandi ya da odeme/iptal/not penceresi acildi -> EKLEME (Web POS ile ayni kural)
+    if (!mounted || widget.ticketId != ticketIdAninda || ModalRoute.of(context)?.isCurrent != true) {
+      eklenmedi();
+      return;
+    }
     final r = BarkodCozucu.coz(kod, _products, _terazi);
     switch (r.tip) {
       case BarkodTip.yok:
@@ -241,7 +255,8 @@ extension _TartiBarkod on _AddItemModalState {
   /// Urun combo / coklu secim / icerik gerektiriyorsa secim ekrani acilir (elle dokunmakla ayni yol).
   Future<void> _varyantBarkoduEkle(Map<String, dynamic> product, Map<String, dynamic> variant) async {
     final cokluYaDaOzel = _comboIsActive(product) ||
-        TartiKurallari.truthy(product['variants_allow_multiple_pos']) ||
+        _posCokluVaryant(product) ||
+        _urunGrupluVaryantli(product) ||
         _urunIcerikleri(product).isNotEmpty;
     if (cokluYaDaOzel) {
       await _addProductDirectly(product);

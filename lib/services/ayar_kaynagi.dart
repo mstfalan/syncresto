@@ -96,6 +96,18 @@ class AyarKaynagi extends ChangeNotifier {
     return alanlar.where((a) => a.fis || prefsAnahtarlari.contains(a.anahtar)).map((a) => a.ad).toList();
   }
 
+  /// Kurulum ekraninda anahtar kaydedildikten sonra. "Guncellemeyle/yeniden baglanmayla fis degismez" sarti:
+  ///  - FARKLI isletme (anahtar ozeti degisti)            -> yeni kurulum (panel izlenir)
+  ///  - goc hic yapilmamis VE 10 ayarin hicbiri prefs'te yok -> gercek ilk kurulum (panel izlenir)
+  ///  - diger her durum (ayni anahtar yeniden girildi, ozeti olmayan eski kasa...) -> DOKUNULMAZ
+  static Future<void> kurulumSonrasi({required bool farkliIsletme}) async {
+    try {
+      final p = await SharedPreferences.getInstance();
+      final ilkKurulum = p.getBool(gocAnahtari) != true && !alanlar.any((a) => p.containsKey(a.anahtar));
+      if (farkliIsletme || ilkKurulum) await yeniKurulum();
+    } catch (_) {}
+  }
+
   /// Yeni kurulum / isletme (API anahtari) degisimi: hicbir ayar kasaya ozel degil -> panel izlenir.
   static Future<void> yeniKurulum() async {
     try {

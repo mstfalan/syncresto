@@ -96,8 +96,9 @@ class _SetupScreenState extends State<SetupScreen> {
 
         await widget.storageService.saveApiUrl(apiUrl);
         await widget.storageService.saveApiKey(apiKey, result['restaurant_name'] ?? 'POS');
-        // 1.7.13: yeni kurulum / isletme degisimi -> hicbir ayar "kasaya ozel" degil, panel varsayilani izlenir
-        await AyarKaynagi.yeniKurulum();
+        // 1.7.13: AYNI isletme anahtari yeniden girildiyse "kasaya ozel" liste KORUNUR (fis ayarlari donuk kalir).
+        // Yalniz FARKLI isletme ya da hic ayari olmayan ilk kurulumda panel varsayilani izlenir.
+        await AyarKaynagi.kurulumSonrasi(farkliIsletme: prevHash != null && prevHash != newHash);
         final lanSecret = result['lan_tenant_secret'];
         if (lanSecret is String && lanSecret.isNotEmpty) {
           await widget.storageService.saveLanTenantSecret(lanSecret);

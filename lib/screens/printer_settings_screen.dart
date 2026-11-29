@@ -145,17 +145,17 @@ class _PrinterSettingsScreenState extends State<PrinterSettingsScreen> {
 
     try {
       final printers = await widget.apiService!.getPrinters();
-      setState(() => _serverPrinters = printers);
+      if (mounted) setState(() => _serverPrinters = printers);
 
       // PrinterService'e de yükle
       if (printers.isNotEmpty) {
         await widget.printerService.loadFromServer(() async => printers);
-        setState(() {}); // UI güncelle
+        if (mounted) setState(() {}); // UI güncelle
       }
     } catch (e) {
       print('[PrinterSettings] Sunucudan yazıcı yüklenemedi: $e');
     } finally {
-      setState(() => _isLoadingFromServer = false);
+      if (mounted) setState(() => _isLoadingFromServer = false);
     }
   }
 

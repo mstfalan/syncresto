@@ -3806,6 +3806,8 @@ class _AddItemModalState extends State<AddItemModal> {
   /// Hesap kapat — tüm ürünleri ödeyerek kapat.
   /// methodLabel: dinamik ödeme yönteminin görünen adı (nakit/kart dışı için doğru etiket).
   Future<void> _closeTicket(String paymentMethod, {String? methodLabel}) async {
+    await _okutmaKuyrugunuBekle(); // 1.7.13: okutulan urunler yazilmadan baslamasin (kuyruk bossa aninda gecer)
+    if (!mounted) return;
     // Ödenmemiş ürünleri bul
     await _loadTicketItems();
     final activeItems = _ticketItems.where((i) => i['status'] != 'cancelled').toList();
@@ -3930,6 +3932,8 @@ class _AddItemModalState extends State<AddItemModal> {
 
   /// Yazdır + kapat
   Future<void> _printAndCloseTicket(String paymentMethod) async {
+    await _okutmaKuyrugunuBekle(); // 1.7.13: okutulan urunler yazilmadan baslamasin (kuyruk bossa aninda gecer)
+    if (!mounted) return;
     final label = paymentMethod == 'cash' ? 'Nakit' : 'Kredi Karti';
     final confirmed = await showDialog<bool>(
       context: context,
@@ -4254,6 +4258,8 @@ class _AddItemModalState extends State<AddItemModal> {
 
   /// Parçalı ödeme popup
   Future<void> _openPartialPayment() async {
+    await _okutmaKuyrugunuBekle(); // 1.7.13: okutulan urunler yazilmadan baslamasin (kuyruk bossa aninda gecer)
+    if (!mounted) return;
     // Ticket items'ı yenile
     await _loadTicketItems();
     final activeItems = _ticketItems.where((i) => i['status'] != 'cancelled').toList();
@@ -4389,6 +4395,8 @@ class _AddItemModalState extends State<AddItemModal> {
 
   /// Adisyon iptal
   Future<void> _voidTicket() async {
+    await _okutmaKuyrugunuBekle(); // 1.7.13: okutulan urunler yazilmadan baslamasin (kuyruk bossa aninda gecer)
+    if (!mounted) return;
     // Sebep seçtir — admin panelinde tanimlanan iptal sebepleri (panel_pos_cancel_reasons).
     // Ürün iptali pattern'i ile ayni davranis (line 759 _cancelSelectedItem)
     final reasons = await widget.apiService.getCancelReasons();
@@ -4894,6 +4902,8 @@ class _AddItemModalState extends State<AddItemModal> {
   }
 
   Future<void> _transferTable() async {
+    await _okutmaKuyrugunuBekle(); // 1.7.13: okutulan urunler yazilmadan baslamasin (kuyruk bossa aninda gecer)
+    if (!mounted) return;
     try {
       // 16 May 2026: Hem bos hem dolu masalari listele
       // - Bos masa secilirse → transfer

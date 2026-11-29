@@ -1016,8 +1016,70 @@ class _TablesScreenState extends State<TablesScreen> {
   }
 
   @override
+  // ==================== 1.7.13 — SADECE HIZLI SATIS ====================
+  // Panel > POS Ayarlari > "Sadece Hizli Satis" (masaustu kasa) acik VE bu kasada en az bir hizli satis salonu
+  // varsa masalar ekrani yerine kasa secim ekrani cizilir. Salon yoksa (silinmis / henuz gelmemis) kasa bos
+  // ekranda KALMAZ: normal masalar ekrani gorunur.
+  bool get _yalnizHizliAktif => AyarKaynagi.instance.yalnizHizliSatis && _hizliSalonlar.isNotEmpty;
+  bool _yalnizHizliOtoAcildi = false; // tek kasa varsa giristen sonra satis ekrani BIR KEZ kendiliginden acilir
+  bool _hizliSatisAciliyor = false;
+
+  Future<void> _kasaSec(Map<String, dynamic> salon) async {
+    if (_hizliSatisAciliyor) return;
+    if (!_yetkiVar('open_ticket')) {
+      _showError('Adisyon açma yetkiniz yok');
+      return;
+    }
+    _hizliSatisAciliyor = true;
+    try {
+      await _hizliSatisBaslat(salon);
+    } finally {
+      _hizliSatisAciliyor = false;
+    }
+  }
+
+  void _yalnizHizliOtoAc() {
+    if (_yalnizHizliOtoAcildi || !_yalnizHizliAktif || _hizliSalonlar.length != 1) return;
+    _yalnizHizliOtoAcildi = true;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted && _yalnizHizliAktif && _hizliSalonlar.length == 1) _kasaSec(_hizliSalonlar.first);
+    });
+  }
+
+  String? _markaLogoUrl(ThemeProvider theme) {
+    final raw = theme.brandLogoUrl;
+    if (raw == null || raw.isEmpty) return null;
+    if (raw.startsWith('http://') || raw.startsWith('https://')) return raw;
+    final base = widget.storageService.getBackendUrl() ?? widget.storageService.getApiUrl();
+    if (base == null || base.isEmpty) return null;
+    final b = base.endsWith('/') ? base.substring(0, base.length - 1) : base;
+    return '$b${raw.startsWith('/') ? raw : '/$raw'}';
+  }
+
+  @override
   Widget build(BuildContext context) {
     final theme = Provider.of<ThemeProvider>(context);
+
+    if (_yalnizHizliAktif) {
+      _yalnizHizliOtoAc();
+      return KasaSecimEkrani(
+        garsonAdi: widget.waiter['name']?.toString() ?? '',
+        cihazAdi: widget.storageService.getApiKeyName() ?? 'POS',
+        surum: _appVersion.isEmpty ? '' : 'v$_appVersion',
+        logoUrl: _markaLogoUrl(theme),
+        cevrimici: _isOnline,
+        yukleniyor: _isLoading,
+        salonlar: _hizliSalonlar.map((s) {
+          final o = QuickSaleRules.acikOzet(_tables, [_safeInt(s['id']) ?? -1]);
+          return KasaSecimSalonu(salon: s, ad: s['name']?.toString() ?? 'Hızlı Satış', acikAdet: o.adet, acikTutar: o.tutar);
+        }).toList(),
+        onSalon: _kasaSec,
+        onCikis: _logout,
+        onAyarlar: _openPrinterSettings,
+        onOfflineVeriler: _openOfflineDataModal,
+        ekRozet: FailedPrintBadge(color: const Color(0xFFDC2626), onTap: _openFailedPrintModal),
+      );
+    }
 
     return Scaffold(
       backgroundColor: Colors.grey[100],

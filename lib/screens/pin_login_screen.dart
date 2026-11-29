@@ -19,6 +19,7 @@ import '../services/connectivity_service.dart';
 import '../providers/theme_provider.dart';
 import 'tables_screen.dart';
 import 'setup_screen.dart';
+import '../services/ayar_kaynagi.dart';
 import 'ayarlar_screen.dart';
 
 class PinLoginScreen extends StatefulWidget {
@@ -682,6 +683,8 @@ class _PinLoginScreenState extends State<PinLoginScreen>
                 const SizedBox(height: 24),
 
                 // Masa özeti: Toplam - Boş - Dolu (offline'da da cached_tables'tan).
+                // 1.7.13: "Sadece Hizli Satis" kipinde masa sayaclari gosterilmez (masa kullanilmiyor).
+                if (!AyarKaynagi.instance.yalnizHizliSatis)
                 Wrap(
                   spacing: 12,
                   runSpacing: 12,
@@ -1320,4 +1323,219 @@ class _BackdropPainter extends CustomPainter {
 
   @override
   bool shouldRepaint(_BackdropPainter old) => old.t != t;
+}
+
+// ==================== 1.7.13 — SADECE HIZLI SATIS: KASA SECIM EKRANI ====================
+// Panel > Isletme > POS Ayarlari > "Sadece Hizli Satis" acikken, PIN'den sonra masalar ekrani YERINE bu ekran gelir.
+// Gorunum giris (PIN) ekraniyla AYNI: ayni zemin + balonlar, solda marka/saat, sagda kart. Kartta PIN tuslari yerine
+// hizli satis kasalari (salonlari) durur; dokununca satis penceresi acilir. Masa, salon sekmesi, masa sayaci YOK.
+class KasaSecimSalonu {
+  final Map<String, dynamic> salon;
+  final String ad;
+  final int acikAdet;
+  final double acikTutar;
+  const KasaSecimSalonu({required this.salon, required this.ad, this.acikAdet = 0, this.acikTutar = 0});
+}
+
+class KasaSecimEkrani extends StatelessWidget {
+  final String garsonAdi;
+  final String cihazAdi;
+  final String surum;
+  final String? logoUrl;
+  final bool cevrimici;
+  final bool yukleniyor;
+  final List<KasaSecimSalonu> salonlar;
+  final void Function(Map<String, dynamic> salon) onSalon;
+  final VoidCallback onCikis;
+  final VoidCallback onAyarlar;
+  final VoidCallback? onOfflineVeriler;
+  final Widget? ekRozet; // cikmayan fis rozeti vb.
+  const KasaSecimEkrani({
+    super.key,
+    required this.garsonAdi,
+    required this.cihazAdi,
+    required this.surum,
+    required this.logoUrl,
+    required this.cevrimici,
+    required this.yukleniyor,
+    required this.salonlar,
+    required this.onSalon,
+    required this.onCikis,
+    required this.onAyarlar,
+    this.onOfflineVeriler,
+    this.ekRozet,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Provider.of<ThemeProvider>(context);
+    return Scaffold(
+      body: Stack(
+        children: [
+          Positioned.fill(child: Container(decoration: BoxDecoration(gradient: theme.backgroundGradient))),
+          const Positioned.fill(child: RepaintBoundary(child: _AnimatedBackdrop())),
+          LayoutBuilder(builder: (context, c) {
+            final genis = c.maxWidth >= 900;
+            final kart = Center(
+              child: SingleChildScrollView(padding: const EdgeInsets.all(24), child: _kart(context, theme)),
+            );
+            if (!genis) return kart;
+            return Row(children: [
+              Expanded(flex: 5, child: _marka(theme)),
+              Expanded(flex: 4, child: kart),
+            ]);
+          }),
+          Positioned(
+            top: 16,
+            right: 16,
+            child: Row(mainAxisSize: MainAxisSize.min, children: [
+              if (ekRozet != null) Padding(padding: const EdgeInsets.only(right: 8), child: ekRozet!),
+              if (onOfflineVeriler != null) _yuvarlak(Icons.cloud_sync_outlined, 'Offline Veriler', onOfflineVeriler!),
+              _yuvarlak(Icons.settings_outlined, 'Ayarlar', onAyarlar),
+              _yuvarlak(Icons.logout, 'Çıkış Yap', onCikis),
+            ]),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _yuvarlak(IconData ikon, String ipucu, VoidCallback onTap) => Padding(
+        padding: const EdgeInsets.only(left: 8),
+        child: Material(
+          color: Colors.white.withOpacity(0.85),
+          shape: const CircleBorder(),
+          child: IconButton(icon: Icon(ikon, color: const Color(0xFF475569)), tooltip: ipucu, onPressed: onTap),
+        ),
+      );
+
+  Widget _marka(ThemeProvider theme) {
+    final url = logoUrl;
+    final adYazi = Text(theme.brandName,
+        style: const TextStyle(color: Color(0xFF1F2937), fontSize: 30, fontWeight: FontWeight.w800, letterSpacing: -0.5));
+    return Padding(
+      padding: const EdgeInsets.all(48),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        mainAxisAlignment: MainAxisAlignment.center,
+        children: [
+          Container(
+            padding: const EdgeInsets.symmetric(horizontal: 22, vertical: 16),
+            decoration: BoxDecoration(
+              color: Colors.white,
+              borderRadius: BorderRadius.circular(16),
+              boxShadow: [BoxShadow(color: Colors.black.withOpacity(0.12), blurRadius: 16, offset: const Offset(0, 6))],
+            ),
+            child: (url != null && url.isNotEmpty)
+                ? Image.network(url, width: 220, height: 84, fit: BoxFit.contain, errorBuilder: (_, __, ___) => adYazi)
+                : adYazi,
+          ),
+          const SizedBox(height: 40),
+          const _LiveClock(),
+          const SizedBox(height: 28),
+          // Masa sayaclari BILEREK yok (sadece hizli satis kipinde masa kullanilmiyor). Yalniz baglanti durumu.
+          Container(
+            padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 9),
+            decoration: BoxDecoration(
+              color: Colors.white.withOpacity(0.15),
+              borderRadius: BorderRadius.circular(999),
+              border: Border.all(color: Colors.white.withOpacity(0.25)),
+            ),
+            child: Row(mainAxisSize: MainAxisSize.min, children: [
+              Icon(cevrimici ? Icons.cloud_done : Icons.cloud_off,
+                  color: cevrimici ? const Color(0xFF22C55E) : const Color(0xFF94A3B8), size: 16),
+              const SizedBox(width: 8),
+              Text(cevrimici ? 'Çevrimiçi' : 'Çevrimdışı',
+                  style: const TextStyle(color: Colors.white, fontSize: 13, fontWeight: FontWeight.w500)),
+            ]),
+          ),
+          const Spacer(),
+          Row(children: [
+            Icon(Icons.storefront, color: Colors.white.withOpacity(0.75), size: 18),
+            const SizedBox(width: 8),
+            Flexible(
+              child: Text(theme.brandName,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(color: Colors.white.withOpacity(0.9), fontSize: 16, fontWeight: FontWeight.w600)),
+            ),
+          ]),
+          const SizedBox(height: 6),
+          Text([if (surum.isNotEmpty) surum, cihazAdi].join('  ·  '),
+              style: TextStyle(color: Colors.white.withOpacity(0.55), fontSize: 13)),
+        ],
+      ),
+    );
+  }
+
+  Widget _kart(BuildContext context, ThemeProvider theme) {
+    const amber = Color(0xFFF59E0B);
+    return Container(
+      width: 400,
+      padding: const EdgeInsets.all(32),
+      decoration: BoxDecoration(
+        color: Colors.white,
+        borderRadius: BorderRadius.circular(24),
+        boxShadow: [BoxShadow(color: Colors.black.withOpacity(0.18), blurRadius: 40, offset: const Offset(0, 16))],
+      ),
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Container(
+            width: 64,
+            height: 64,
+            decoration: BoxDecoration(color: amber.withOpacity(0.12), shape: BoxShape.circle),
+            child: const Icon(Icons.bolt, color: amber, size: 36),
+          ),
+          const SizedBox(height: 14),
+          const Text('Hızlı Satış', style: TextStyle(fontSize: 24, fontWeight: FontWeight.w800, color: Color(0xFF1F2937))),
+          const SizedBox(height: 4),
+          Text(garsonAdi.isEmpty ? 'Kasanızı seçin' : '$garsonAdi · kasanızı seçin',
+              textAlign: TextAlign.center, style: const TextStyle(fontSize: 14, color: Color(0xFF6B7280))),
+          const SizedBox(height: 22),
+          if (yukleniyor && salonlar.isEmpty)
+            Padding(padding: const EdgeInsets.all(20), child: CircularProgressIndicator(color: theme.primaryColor))
+          else
+            ...salonlar.map((s) => Padding(
+                  padding: const EdgeInsets.only(bottom: 12),
+                  child: Material(
+                    color: amber,
+                    borderRadius: BorderRadius.circular(16),
+                    child: InkWell(
+                      borderRadius: BorderRadius.circular(16),
+                      onTap: () => onSalon(s.salon),
+                      child: Container(
+                        width: double.infinity,
+                        constraints: const BoxConstraints(minHeight: 76),
+                        padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 14),
+                        child: Row(children: [
+                          const Icon(Icons.point_of_sale, color: Colors.white, size: 28),
+                          const SizedBox(width: 14),
+                          Expanded(
+                            child: Column(crossAxisAlignment: CrossAxisAlignment.start, mainAxisSize: MainAxisSize.min, children: [
+                              Text(s.ad,
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: const TextStyle(color: Colors.white, fontSize: 19, fontWeight: FontWeight.w800)),
+                              if (s.acikAdet > 0)
+                                Text('Açık: ${s.acikTutar.toStringAsFixed(0)} TL',
+                                    style: const TextStyle(color: Colors.white, fontSize: 13, fontWeight: FontWeight.w600)),
+                            ]),
+                          ),
+                          const Icon(Icons.chevron_right, color: Colors.white, size: 28),
+                        ]),
+                      ),
+                    ),
+                  ),
+                )),
+          const SizedBox(height: 6),
+          TextButton.icon(
+            onPressed: onCikis,
+            icon: const Icon(Icons.lock_outline, size: 18),
+            label: const Text('Kilitle / garson değiştir'),
+            style: TextButton.styleFrom(foregroundColor: const Color(0xFF6B7280)),
+          ),
+        ],
+      ),
+    );
+  }
 }

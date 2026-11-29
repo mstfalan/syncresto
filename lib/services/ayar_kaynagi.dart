@@ -50,6 +50,10 @@ class AyarKaynagi extends ChangeNotifier {
   bool favGoster = false;
   int favAdet = 0;
 
+  /// SADECE HIZLI SATIS (panel > POS Ayarlari; KASADAN DEGISTIRILEMEZ — kritik): acikken masalar ekrani yerine
+  /// kasa secim ekrani gelir. Sunucu: settings.quick_only = {flutter: bool, webpos: bool}. Bilinmiyorsa kapali.
+  bool yalnizHizliSatis = false;
+
   bool get hazir => _basladi;
 
   Future<void> baslat() => _baslatma ??= _baslat();
@@ -71,6 +75,8 @@ class AyarKaynagi extends ChangeNotifier {
         if (pd != null) m['pos_defaults'] = pd;
         final fav = await db.getCachedSettingJson('favorites');
         if (fav != null) m['favorites'] = fav;
+        final qo = await db.getCachedSettingJson('quick_only');
+        if (qo != null) m['quick_only'] = qo;
         final hepsi = await db.getCachedSettings();
         if (hepsi['barcode_field'] != null) m['barcode_field'] = hepsi['barcode_field'].toString() == 'true';
         await panelAyarlariGeldi(m);
@@ -177,6 +183,12 @@ class AyarKaynagi extends ChangeNotifier {
       if (g != favGoster || n != favAdet) degisti = true;
       favGoster = g;
       favAdet = n;
+    }
+    final qo = s['quick_only'];
+    if (qo is Map) {
+      final y = qo['flutter'] == true;
+      if (y != yalnizHizliSatis) degisti = true;
+      yalnizHizliSatis = y;
     }
     if (yeni.isEmpty && !degisti) return;
     if (yeni.isNotEmpty) {

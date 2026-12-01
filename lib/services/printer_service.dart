@@ -799,6 +799,56 @@ class PrinterService {
 
     // Items
     final items = ticket['items'] as List? ?? [];
+    // 1 Ara 2026 (Mustafa) — PARCALI ODEME FISI: odenmis kalemler (payment_status=='paid') ana
+    // listeden ayrilir, toplamlarin ustunde "ODENENLER" bolumunde odeme yontemiyle basilir;
+    // TOPLAM yerine KALAN (= toplam - odenen) yazilir. Odenen = birim fiyat x adet (iptal haric) —
+    // ekrandaki "Kalan" ile ayni formul (add_item_modal _paidTotal).
+    // 🔴 FIS SOZLESMESI: odenmis kalem YOKSA liste ve toplam BIREBIR eski (0 regresyon).
+    // Ayirma patlarsa eski davranisa donulur (fis dusmez).
+    // Bolum baytlari ana listeden ONCE uretilir: uretim patlarsa ayirma HIC yapilmaz (eski fis) —
+    // listede olmayan kalemin tutari toplamda kalsin diye tutarsiz fis cikmaz (Fable FIS B2).
+    List<dynamic> _anaKalemler = items;
+    List<int> _odenenBaytlari = const [];
+    double _odenenToplam = 0;
+    try {
+      final od = items
+          .where((k) => k is Map && (k['payment_status'] ?? '').toString() == 'paid' && k['status'] != 'cancelled')
+          .toList();
+      if (od.isNotEmpty) {
+        final List<int> odBytes = [];
+        double odTop = 0;
+        odBytes.addAll(generator.hr());
+        odBytes.addAll(generator.text('ODENENLER', styles: const PosStyles(bold: true)));
+        for (final k in od) {
+          final m = k as Map;
+          final ad = _turkishToAscii((m['product_name'] ?? '').toString());
+          final q = m['quantity'] ?? 1;
+          final birim = (m['unit_price'] is num)
+              ? (m['unit_price'] as num).toDouble()
+              : (double.tryParse('${m['unit_price'] ?? ''}') ?? 0.0);
+          final adet = (q is num) ? q.toDouble() : (double.tryParse('$q') ?? 1.0);
+          final tutar = birim * adet;
+          odTop += tutar;
+          odBytes.addAll(generator.row([
+            PosColumn(text: '$q x $ad', width: 8, styles: const PosStyles(align: PosAlign.left)),
+            PosColumn(text: '${tutar.toStringAsFixed(2)} TL', width: 4, styles: const PosStyles(align: PosAlign.right)),
+          ]));
+          // Yontem AYRI satirda: uzun urun adinda kesilmesin (Fable FIS B1)
+          final pm = m['payment_method'];
+          if (pm != null && pm.toString().isNotEmpty) {
+            odBytes.addAll(generator.text('   (${_turkishToAscii(_paymentMethodLabel(pm.toString()))})'));
+          }
+        }
+        _odenenBaytlari = odBytes;
+        _odenenToplam = odTop;
+        _anaKalemler = items.where((k) => !od.contains(k)).toList();
+      }
+    } catch (odErr) {
+      print('[Printer] ODENENLER hazirlanamadi (eski fis): $odErr');
+      _anaKalemler = items;
+      _odenenBaytlari = const [];
+      _odenenToplam = 0;
+    }
     // 9 Agu 2026 — kalem garson·saat gosterimi (kasa toggle, Yazici Ayarlari; varsayilan ACIK).
     final bool _gsKasa = await _kalemGarsonSaatGoster(mutfak: false);
     // 1 Agu 2026 — COMBO GRUPLAMA (Mustafa: "ana urunun adi yazicak, secilenler altinda
@@ -811,9 +861,9 @@ class PrinterService {
     // musteri 1 urun gorur (tek satir, tutar = grup toplami). Kanit (split_parent_id) yoksa
     // liste AYNEN doner -> fis BIREBIR eski. Hata -> katlamasiz (fis dusmez). Toplamlar
     // adisyondan gelir, degismez (parca tutarlari zaten subtotal'da).
-    List<dynamic> _kasaKalemler = items;
+    List<dynamic> _kasaKalemler = _anaKalemler;
     try {
-      _kasaKalemler = KalemBolme.parcalariAnaSatiraKatla(items);
+      _kasaKalemler = KalemBolme.parcalariAnaSatiraKatla(_anaKalemler);
     } catch (bolErr) {
       print('[Printer] bolunmus kalem katlama atlandi (parcalar ayri basiliyor): $bolErr');
     }
@@ -923,6 +973,11 @@ class PrinterService {
       }
     }
 
+    // 1 Ara 2026 — PARCALI ODEME: hazirlanmis ODENENLER bolumu (yoksa 0 bayt -> fis BIREBIR eski).
+    // Bolum ana listeden ONCE uretildigi icin kitaplik basina hizalama komutu koymaz; akista ana listeden
+    // SONRA basildigindan acik sifirlama (ESC a 0 sola hizala + ESC E 0 kalin kapali) eklenir (Fable FIS2 B5).
+    if (_odenenBaytlari.isNotEmpty) bytes += <int>[0x1b, 0x61, 0x00, 0x1b, 0x45, 0x00] + _odenenBaytlari;
+
     bytes += generator.hr();
 
     // Totals
@@ -975,14 +1030,40 @@ class PrinterService {
       ]);
     }
 
+    // 1 Ara 2026 — PARCALI ODEME: odenen dusulur, etiket KALAN. Odenen yoksa BIREBIR eski.
+    final bool _parcali = _odenenToplam > 0;
+    double _yazilacak = total;
+    if (_parcali) {
+      if (ikram <= 0 && discount <= 0) {
+        bytes += generator.row([
+          PosColumn(text: 'Ara Toplam:', width: 8),
+          PosColumn(
+            text: '${subtotal.toStringAsFixed(2)} TL',
+            width: 4,
+            styles: const PosStyles(align: PosAlign.right),
+          ),
+        ]);
+      }
+      bytes += generator.row([
+        PosColumn(text: 'Odenen:', width: 8),
+        PosColumn(
+          text: '-${_odenenToplam.toStringAsFixed(2)} TL',
+          width: 4,
+          styles: const PosStyles(align: PosAlign.right),
+        ),
+      ]);
+      _yazilacak = total - _odenenToplam;
+      if (_yazilacak < 0.005) _yazilacak = 0;
+    }
+
     bytes += generator.row([
       PosColumn(
-        text: 'TOPLAM:',
+        text: _parcali ? 'KALAN:' : 'TOPLAM:',
         width: 8,
         styles: const PosStyles(bold: true, height: PosTextSize.size2),
       ),
       PosColumn(
-        text: '${total.toStringAsFixed(2)} TL',
+        text: '${_yazilacak.toStringAsFixed(2)} TL',
         width: 4,
         styles: const PosStyles(
           align: PosAlign.right,

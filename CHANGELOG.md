@@ -1,5 +1,12 @@
 # SyncResto POS - Changelog & Yapılanlar
 
+## v1.7.14+76 (1 Aralık 2026)
+
+### Parçalı ödeme
+- **Adisyon fişi**: parçalı ödemeden sonra alınan fişte ödenmiş ürünler ayrı **ÖDENENLER** bölümünde, altında ödeme yöntemiyle (Nakit, Kredi Kartı…) basılır; en altta **Ödenen** ve **KALAN** yazar. Ödenmiş ürün yoksa fiş birebir eskisi gibidir. Çevrimdışında da aynı.
+- **Ekrandaki Kalan** artık indirimi, paket indirimini ve ikramı düşer (fiş ve sunucuyla aynı tutar).
+- **İndirim son ödemede düşer**: parçalı ödeme penceresinde kalan ürünlerin tamamı seçilince tahsil edilecek tutar indirimli gösterilir ("Ürünler / İndirim" satırıyla); "Öde ve Kapat" onay metinleri de indirimli tutarı yazar. Ara ödemeler tam fiyattır.
+
 ## v1.7.13+75 (29 Kasım 2026)
 
 ### Yeni — Tartılı ürün ve barkod

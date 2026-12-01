@@ -151,7 +151,10 @@ void main() {
       final ps = File('lib/services/printer_service.dart').readAsStringSync().replaceAll('\r\n', '\n');
       final kasa = ps.substring(ps.indexOf('Future<List<int>> _generateTicketReceipt('),
           ps.indexOf('Future<List<int>> _generateOrderReceipt('));
-      expect(kasa.contains('KalemBolme.parcalariAnaSatiraKatla(items)'), isTrue);
+      // 1 Ara 2026: parcali odeme fisi — katlama ODENMEMIS kalemlere uygulanir (_anaKalemler;
+      // odenmis kalem yoksa _anaKalemler == items, fis birebir eski).
+      expect(kasa.contains('KalemBolme.parcalariAnaSatiraKatla(_anaKalemler)'), isTrue);
+      expect(kasa.contains('List<dynamic> _anaKalemler = items;'), isTrue);
       final mutfak = ps.substring(ps.indexOf('Future<List<int>> _generateKitchenReceipt('),
           ps.indexOf('Future<bool> printClosingReceipt('));
       expect(mutfak.contains('KalemBolme.parcasiz(items)'), isTrue);

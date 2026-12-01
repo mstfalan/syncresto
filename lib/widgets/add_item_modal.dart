@@ -3868,7 +3868,8 @@ class _AddItemModalState extends State<AddItemModal> {
       barrierDismissible: false,
       builder: (ctx) => AlertDialog(
         title: const Text('Hesap Kapat', style: TextStyle(fontSize: 22)),
-        content: Text('${unpaidIds.length} ürün ${unpaidTotal.toStringAsFixed(2)} TL $label ile ödenecek ve hesap kapatılacak.\n\nDevam edilsin mi?', style: const TextStyle(fontSize: 16)),
+        // 1 Ara 2026: indirim SON odemede duser -> onay metni tahsil edilecek tutari gosterir (yalniz gosterim)
+        content: Text('${unpaidIds.length} ürün ${() { final k = unpaidTotal - (_ticketDiscount + _comboDiscount); return k < 0.005 ? 0.0 : k; }().toStringAsFixed(2)} TL $label ile ödenecek ve hesap kapatılacak.${(_ticketDiscount + _comboDiscount) > 0 ? '\n(Ürünler ${unpaidTotal.toStringAsFixed(2)} TL, indirim -${(_ticketDiscount + _comboDiscount).toStringAsFixed(2)} TL)' : ''}\n\nDevam edilsin mi?', style: const TextStyle(fontSize: 16)),
         actionsAlignment: MainAxisAlignment.spaceEvenly,
         actionsPadding: const EdgeInsets.fromLTRB(16, 0, 16, 16),
         actions: [
@@ -4314,6 +4315,8 @@ class _AddItemModalState extends State<AddItemModal> {
       barrierDismissible: false,
       builder: (ctx) => _PartialPaymentDialog(
         items: activeItems,
+        // 1 Ara 2026 (Mustafa): indirim SON odemede duser -> pencere son odemede indirimli tahsil tutarini gosterir
+        kapanisIndirimi: _ticketDiscount + _comboDiscount,
         ticketId: serverTicketId!,
         waiterId: widget.waiterId,
         apiService: widget.apiService,
@@ -5488,6 +5491,16 @@ class _AddItemModalState extends State<AddItemModal> {
   double get _ikramTotal => IkramRules.ikramToplami(_ticketItems); // toplam dusum: ikram + zayi
   double get _zayiTotal => ZayiKurallari.zayiToplami(_ticketItems); // 1.7.13: yalniz gosterim kirilimi
 
+  /// 1 Ara 2026 (Mustafa) — ekranda gosterilen "Kalan" = tahsil edilecek tutar:
+  /// toplam (ara toplam - indirim - combo - ikram) - odenen. Eskiden _unpaidTotal (indirimi/combo'yu
+  /// dusmeyen ham odenmemis toplam) gosteriliyordu -> indirimli parcali odemede ekran fisten/sunucudan
+  /// fazla gosteriyordu. Indirim ve combo yoksa sonuc _unpaidTotal ile AYNI (odenen kalem ikram olamaz).
+  /// Yalniz GOSTERIM; odeme/kapanis tutarlarina dokunmaz.
+  double get _kalanTahsil {
+    final k = _ticketTotal - _paidTotal;
+    return k < 0.005 ? 0 : k;
+  }
+
   double get _ticketSubtotal {
     double total = 0;
     for (var item in _ticketItems) {
@@ -6056,7 +6069,7 @@ class _AddItemModalState extends State<AddItemModal> {
                     mainAxisAlignment: MainAxisAlignment.spaceBetween,
                     children: [
                       Text('Kalan', style: TextStyle(fontSize: 11, color: Colors.orange[700])),
-                      Text('${_unpaidTotal.toStringAsFixed(2)} TL', style: TextStyle(fontSize: 11, fontWeight: FontWeight.bold, color: Colors.orange[700])),
+                      Text('${_kalanTahsil.toStringAsFixed(2)} TL', style: TextStyle(fontSize: 11, fontWeight: FontWeight.bold, color: Colors.orange[700])),
                     ],
                   ),
                   const SizedBox(height: 4),
@@ -6735,8 +6748,8 @@ class _AddItemModalState extends State<AddItemModal> {
         final brutToplam = liste.fold<double>(0, (t, g) => t + (g['tutar'] as double));
         final ikramTutari = _ikramTotal;
         final toplamTutar = (brutToplam - ikramTutari) < 0 ? 0.0 : (brutToplam - ikramTutari);
-        // Kalan = odenmemis + ikram olmayan kalemler (tahsil edilecek gercek miktar)
-        final kalanTutar = _unpaidTotal;
+        // Kalan = tahsil edilecek gercek miktar (indirim + combo + ikram dusulmus, odenen dusulmus)
+        final kalanTutar = _kalanTahsil;
 
         return Dialog(
         shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
@@ -7537,9 +7550,13 @@ class _PartialPaymentDialog extends StatefulWidget {
   final VoidCallback? onItemsChanged;
   // 28 Eki 2026 BOL: pencere listesini SUNUCUDAN tazele (aktif kalemleri doner; null = tazelenemedi).
   final Future<List<dynamic>?> Function()? reloadItems;
+  // 1 Ara 2026: adisyon indirimi (manuel + combo). Kalem odemeleri tam fiyat; indirim SON odemede duser
+  // (sunucu close() final_total'dan dusuyor, posOdemeDagilimi farki kapanis yontemine yaziyor). Yalniz GOSTERIM.
+  final double kapanisIndirimi;
 
   const _PartialPaymentDialog({
     required this.items,
+    this.kapanisIndirimi = 0,
     required this.ticketId,
     required this.apiService,
     required this.onPaymentComplete,
@@ -7580,6 +7597,29 @@ class _PartialPaymentDialogState extends State<_PartialPaymentDialog> {
       }
     }
     return total;
+  }
+
+  /// Secim, kalan TUM odenmemis (ikram olmayan) kalemleri kapsiyor mu? -> bu SON odeme.
+  bool get _sonOdeme {
+    if (_selectedIds.isEmpty) return false;
+    for (var item in _items) {
+      if (item['payment_status'] == 'paid' || IkramRules.kalemIkramMi(item)) continue;
+      final id = item['id'] as int?;
+      if (id == null || !_selectedIds.contains(id)) return false;
+    }
+    return true;
+  }
+
+  /// Son odemede dusulecek indirim (secili tutari asamaz).
+  double get _sonOdemeIndirimi {
+    if (!_sonOdeme || widget.kapanisIndirimi <= 0) return 0;
+    return widget.kapanisIndirimi > _selectedTotal ? _selectedTotal : widget.kapanisIndirimi;
+  }
+
+  /// Ekranda gosterilen "Kalan": odenmemis toplam - indirim (ekran alt ozetiyle ayni anlam).
+  double get _kalanGosterim {
+    final k = _totalAmount - (widget.kapanisIndirimi > 0 ? widget.kapanisIndirimi : 0);
+    return k < 0.005 ? 0 : k;
   }
 
   double get _totalAmount {
@@ -7794,7 +7834,8 @@ class _PartialPaymentDialogState extends State<_PartialPaymentDialog> {
       barrierDismissible: false,
       builder: (ctx) => AlertDialog(
         title: const Text('Adisyon Kapat', style: TextStyle(fontSize: 22)),
-        content: Text('${unpaidIds.length} ürün ${unpaidTotal.toStringAsFixed(2)} TL $label ile ödenecek ve adisyon kapatılacak.\n\nDevam edilsin mi?', style: const TextStyle(fontSize: 16)),
+        // 1 Ara 2026: indirim SON odemede duser -> onay metni tahsil edilecek tutari gosterir (yalniz gosterim)
+        content: Text('${unpaidIds.length} ürün ${() { final k = unpaidTotal - widget.kapanisIndirimi; return k < 0.005 ? 0.0 : k; }().toStringAsFixed(2)} TL $label ile ödenecek ve adisyon kapatılacak.${widget.kapanisIndirimi > 0 ? '\n(Ürünler ${unpaidTotal.toStringAsFixed(2)} TL, indirim -${widget.kapanisIndirimi.toStringAsFixed(2)} TL)' : ''}\n\nDevam edilsin mi?', style: const TextStyle(fontSize: 16)),
         actionsAlignment: MainAxisAlignment.spaceEvenly,
         actionsPadding: const EdgeInsets.fromLTRB(16, 0, 16, 16),
         actions: [
@@ -7996,11 +8037,16 @@ class _PartialPaymentDialogState extends State<_PartialPaymentDialog> {
                                   Text('Seçili: ${_selectedIds.length} ürün', style: TextStyle(color: Colors.grey[600], fontSize: 13)),
                                   const SizedBox(height: 8),
                                   Text(
-                                    '${_selectedTotal.toStringAsFixed(2)} TL',
+                                    '${(_selectedTotal - _sonOdemeIndirimi).toStringAsFixed(2)} TL',
                                     style: TextStyle(fontSize: 28, fontWeight: FontWeight.bold, color: theme.primaryColor),
                                   ),
+                                  if (_sonOdemeIndirimi > 0) ...[
+                                    const SizedBox(height: 4),
+                                    Text('Ürünler: ${_selectedTotal.toStringAsFixed(2)} TL', style: TextStyle(color: Colors.grey[600], fontSize: 12)),
+                                    Text('İndirim: -${_sonOdemeIndirimi.toStringAsFixed(2)} TL', style: TextStyle(color: Colors.red[700], fontSize: 12, fontWeight: FontWeight.w600)),
+                                  ],
                                   const Divider(),
-                                  Text('Kalan: ${_totalAmount.toStringAsFixed(2)} TL', style: TextStyle(color: Colors.grey[600], fontSize: 13)),
+                                  Text('Kalan: ${_kalanGosterim.toStringAsFixed(2)} TL', style: TextStyle(color: Colors.grey[600], fontSize: 13)),
                                 ],
                               ),
                             ),

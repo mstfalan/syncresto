@@ -29,6 +29,7 @@ import '../widgets/update_modal.dart';
 import '../services/quick_sale_rules.dart'; // 8 Eyl 2026: HIZLI SATIS
 import '../services/quick_sale_flow.dart';
 import '../widgets/quick_sale_host.dart';
+import '../services/masa_acan_etiketi.dart'; // 13 Ara 2026: Web - garson / kasa - garson
 
 class TablesScreen extends StatefulWidget {
   final StorageService storageService;
@@ -163,15 +164,26 @@ class _TablesScreenState extends State<TablesScreen> {
   // initial_sync_screen sadece ilk acilista kontrol ediyordu, calisma
   // sirasinda yeni sürüm bildirimi yoktu — bu fix onu çozer.
   // Idempotent: kullanici 'Sonra' derse 24 saat tekrar gosterme (VersionService).
+  // 13 Ara 2026 denetim: masalar ekrani her PIN girisinde yeniden kuruluyor; ilk kontrol her seferinde
+  // calisip bir kasada 7 gunde 426 surum/lisans denetimi yapiyordu. Surec genelinde son denetim tutulur,
+  // 3 saatten yeniyse ilk kontrol atlanir (3 saatlik periyodik kontrol aynen).
+  static DateTime? _sonSurumDenetimi;
+  Timer? _ilkSurumTimer;
+
   void _startVersionCheck() {
     // Ilk kontrol 60 saniye sonra (acilis sırasinda zaten initial_sync kontrol etti)
-    Timer(const Duration(seconds: 60), () => _checkVersion());
+    _ilkSurumTimer = Timer(const Duration(seconds: 60), () {
+      final son = _sonSurumDenetimi;
+      if (son != null && DateTime.now().difference(son) < const Duration(hours: 3)) return;
+      _checkVersion();
+    });
     // Sonra her 3 saatte bir
     _versionCheckTimer = Timer.periodic(const Duration(hours: 3), (_) => _checkVersion());
   }
 
   Future<void> _checkVersion() async {
     if (!_isOnline || !mounted || _updateModalOpen) return;
+    _sonSurumDenetimi = DateTime.now();
     try {
       final result = await _versionService.checkForUpdates();
       if (!mounted) return;
@@ -230,6 +242,7 @@ class _TablesScreenState extends State<TablesScreen> {
     _licenseCheckTimer?.cancel();
     _pendingCountTimer?.cancel();
     _versionCheckTimer?.cancel();
+    _ilkSurumTimer?.cancel();
     _connectivitySubscription?.cancel();
     _pushDebounce?.cancel(); // 21 Tem 2026: masa push debounce
     failedKitchenPrintsChanged.removeListener(_maybeAutoOpenFailedModal); // 24 Tem: oto-pop dinleyici
@@ -1086,7 +1099,7 @@ class _TablesScreenState extends State<TablesScreen> {
     }
 
     return Scaffold(
-      backgroundColor: Colors.grey[100],
+      backgroundColor: const Color(0xFFF1F5F9), // 13 Ara 2026 MODERN: acik gri-mavi zemin
       body: Column(
         children: [
           // Header
@@ -1111,12 +1124,10 @@ class _TablesScreenState extends State<TablesScreen> {
 
   Widget _buildHeader(ThemeProvider theme) {
     return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 24, vertical: 16),
-      decoration: BoxDecoration(
+      padding: const EdgeInsets.symmetric(horizontal: 24, vertical: 14),
+      decoration: const BoxDecoration(
         color: Colors.white,
-        boxShadow: [
-          BoxShadow(color: Colors.black.withValues(alpha: 0.05), blurRadius: 4, offset: const Offset(0, 2)),
-        ],
+        border: Border(bottom: BorderSide(color: Color(0xFFE2E8F0))),
       ),
       child: Row(
         children: [
@@ -1134,15 +1145,16 @@ class _TablesScreenState extends State<TablesScreen> {
                 Container(
                   padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
                   decoration: BoxDecoration(
-                    color: Colors.grey[200],
-                    borderRadius: BorderRadius.circular(12),
+                    color: const Color(0xFFF1F5F9),
+                    borderRadius: BorderRadius.circular(999),
+                    border: Border.all(color: const Color(0xFFE2E8F0)),
                   ),
                   child: Text(
                     'v$_appVersion',
-                    style: TextStyle(
+                    style: const TextStyle(
                       fontSize: 11,
-                      color: Colors.grey[600],
-                      fontWeight: FontWeight.w500,
+                      color: Color(0xFF64748B),
+                      fontWeight: FontWeight.w600,
                     ),
                   ),
                 ),
@@ -1156,22 +1168,22 @@ class _TablesScreenState extends State<TablesScreen> {
           if (!_isOnline)
             Container(
               margin: const EdgeInsets.only(right: 16),
-              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 7),
               decoration: BoxDecoration(
-                color: Colors.orange[100],
-                borderRadius: BorderRadius.circular(20),
-                border: Border.all(color: Colors.orange),
+                color: const Color(0xFFFFF7ED),
+                borderRadius: BorderRadius.circular(999),
+                border: Border.all(color: const Color(0xFFFDBA74)),
               ),
-              child: Row(
+              child: const Row(
                 mainAxisSize: MainAxisSize.min,
                 children: [
-                  Icon(Icons.cloud_off, color: Colors.orange[800], size: 16),
-                  const SizedBox(width: 6),
+                  Icon(Icons.cloud_off_rounded, color: Color(0xFFC2410C), size: 16),
+                  SizedBox(width: 6),
                   Text(
                     'Offline Mod',
                     style: TextStyle(
-                      color: Colors.orange[800],
-                      fontWeight: FontWeight.w600,
+                      color: Color(0xFFC2410C),
+                      fontWeight: FontWeight.w700,
                       fontSize: 12,
                     ),
                   ),
@@ -1186,17 +1198,19 @@ class _TablesScreenState extends State<TablesScreen> {
               Text(
                 _currentTime,
                 style: const TextStyle(
-                  color: Color(0xFF1F2937),
+                  color: Color(0xFF0F172A),
                   fontSize: 28,
-                  fontWeight: FontWeight.bold,
-                  fontFamily: 'monospace',
+                  fontWeight: FontWeight.w800,
+                  letterSpacing: -0.5,
+                  fontFeatures: [FontFeature.tabularFigures()],
                 ),
               ),
               Text(
                 _currentDate,
-                style: TextStyle(
-                  color: Colors.grey[600],
+                style: const TextStyle(
+                  color: Color(0xFF64748B),
                   fontSize: 12,
+                  fontWeight: FontWeight.w500,
                 ),
               ),
             ],
@@ -1207,17 +1221,20 @@ class _TablesScreenState extends State<TablesScreen> {
           // Garson Değiştir (Kilit) — tıklayınca PIN ekranı açılır, garson değiştirilebilir
           Padding(
             padding: const EdgeInsets.only(right: 12),
-            child: Material(
-              color: theme.primaryColor.withOpacity(0.10),
-              borderRadius: BorderRadius.circular(12),
-              child: InkWell(
-                onTap: _switchWaiter,
-                borderRadius: BorderRadius.circular(12),
-                child: Container(
-                  width: 56,
-                  height: 56,
-                  alignment: Alignment.center,
-                  child: Icon(Icons.lock_outline, color: theme.primaryColor, size: 32),
+            child: Tooltip(
+              message: 'Kilitle / garson değiştir',
+              child: Material(
+                color: theme.primaryColor.withOpacity(0.10),
+                borderRadius: BorderRadius.circular(14),
+                child: InkWell(
+                  onTap: _switchWaiter,
+                  borderRadius: BorderRadius.circular(14),
+                  child: Container(
+                    width: 52,
+                    height: 52,
+                    alignment: Alignment.center,
+                    child: Icon(Icons.lock_outline_rounded, color: theme.primaryColor, size: 28),
+                  ),
                 ),
               ),
             ),
@@ -1258,37 +1275,44 @@ class _TablesScreenState extends State<TablesScreen> {
               ),
             ],
             child: Container(
-              padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
+              padding: const EdgeInsets.fromLTRB(6, 6, 10, 6),
               decoration: BoxDecoration(
-                color: Colors.grey[100],
-                borderRadius: BorderRadius.circular(8),
+                color: const Color(0xFFF8FAFC),
+                borderRadius: BorderRadius.circular(999),
+                border: Border.all(color: const Color(0xFFE2E8F0)),
               ),
               child: Row(
                 children: [
-                  CircleAvatar(
-                    backgroundColor: theme.primaryColor,
-                    radius: 18,
+                  Container(
+                    width: 38,
+                    height: 38,
+                    alignment: Alignment.center,
+                    decoration: BoxDecoration(
+                      gradient: theme.backgroundGradient,
+                      shape: BoxShape.circle,
+                    ),
                     child: Text(
                       (widget.waiter['name'] ?? 'G')[0].toUpperCase(),
-                      style: const TextStyle(color: Colors.white, fontWeight: FontWeight.bold),
+                      style: const TextStyle(color: Colors.white, fontWeight: FontWeight.w800, fontSize: 16),
                     ),
                   ),
-                  const SizedBox(width: 12),
+                  const SizedBox(width: 10),
                   Column(
                     crossAxisAlignment: CrossAxisAlignment.start,
+                    mainAxisSize: MainAxisSize.min,
                     children: [
                       Text(
                         widget.waiter['name'] ?? 'Garson',
-                        style: const TextStyle(color: Color(0xFF1F2937), fontWeight: FontWeight.w500),
+                        style: const TextStyle(color: Color(0xFF0F172A), fontWeight: FontWeight.w700, fontSize: 14),
                       ),
-                      Text(
+                      const Text(
                         'Garson',
-                        style: TextStyle(color: Colors.grey[600], fontSize: 12),
+                        style: TextStyle(color: Color(0xFF64748B), fontSize: 11, fontWeight: FontWeight.w500),
                       ),
                     ],
                   ),
-                  const SizedBox(width: 8),
-                  Icon(Icons.arrow_drop_down, color: Colors.grey[600]),
+                  const SizedBox(width: 4),
+                  const Icon(Icons.keyboard_arrow_down_rounded, color: Color(0xFF64748B)),
                 ],
               ),
             ),
@@ -1671,6 +1695,9 @@ class _TablesScreenState extends State<TablesScreen> {
       'offline': r.offline,
     });
     final masaMap = masa;
+    // 13 Ara 2026 denetim: onExit iki kez gelirse (cift kapatma) ikinci pop() masalar ekranini da
+    // kapatmaya calisip "Null check"/"Bad state: No element" ile cokuyordu (sahada 2 olay). Tek sefer.
+    var cikildi = false;
     await showDialog(
       context: context,
       barrierDismissible: false,
@@ -1684,7 +1711,13 @@ class _TablesScreenState extends State<TablesScreen> {
         initialTicketId: r.ticketId!,
         flow: flow,
         onExit: () {
-          Navigator.of(context).pop();
+          if (cikildi) return;
+          cikildi = true;
+          // Kapanis istisnasi cagirana (or. _sendToKitchen) sizip fis basilmisken "Mutfaga gonderilemedi"
+          // dedirtmesin: pop hatasi yutulur, liste yine yenilenir.
+          try {
+            if (context.mounted) Navigator.of(context).pop();
+          } catch (_) {}
           _loadData(silent: true);
         },
       ),
@@ -1695,7 +1728,10 @@ class _TablesScreenState extends State<TablesScreen> {
   Widget _buildSectionTabs() {
     return Container(
       padding: const EdgeInsets.symmetric(vertical: 12),
-      color: Colors.white,
+      decoration: const BoxDecoration(
+        color: Colors.white,
+        border: Border(bottom: BorderSide(color: Color(0xFFE2E8F0))),
+      ),
       child: SingleChildScrollView(
         scrollDirection: Axis.horizontal,
         padding: const EdgeInsets.symmetric(horizontal: 24),
@@ -1713,41 +1749,49 @@ class _TablesScreenState extends State<TablesScreen> {
                   color: Colors.transparent,
                   child: InkWell(
                     onTap: () => setState(() => _selectedSectionId = sectionId),
-                    borderRadius: BorderRadius.circular(8),
-                    child: Container(
+                    borderRadius: BorderRadius.circular(14),
+                    child: AnimatedContainer(
+                      duration: const Duration(milliseconds: 160),
                       constraints: const BoxConstraints(minHeight: 56, minWidth: 120),
-                      padding: const EdgeInsets.symmetric(horizontal: 28, vertical: 16),
+                      padding: const EdgeInsets.symmetric(horizontal: 24, vertical: 14),
                       decoration: BoxDecoration(
-                        color: isSelected ? color : Colors.grey[100],
-                        borderRadius: BorderRadius.circular(12),
+                        color: isSelected ? color : Colors.white,
+                        borderRadius: BorderRadius.circular(14),
                         border: Border.all(
-                          color: isSelected ? color : Colors.grey[300]!,
-                          width: 2,
+                          color: isSelected ? color : const Color(0xFFE2E8F0),
+                          width: 1.5,
                         ),
+                        boxShadow: isSelected
+                            ? [BoxShadow(color: color.withValues(alpha: 0.30), blurRadius: 12, offset: const Offset(0, 4))]
+                            : null,
                       ),
                       child: Row(
                         children: [
+                          if (!isSelected) ...[
+                            Container(width: 8, height: 8, decoration: BoxDecoration(color: color, shape: BoxShape.circle)),
+                            const SizedBox(width: 8),
+                          ],
                           Text(
                             section['name'],
                             style: TextStyle(
-                              color: isSelected ? Colors.white : Colors.grey[700],
+                              color: isSelected ? Colors.white : const Color(0xFF334155),
                               fontWeight: FontWeight.w700,
                               fontSize: 16,
                             ),
                           ),
                           const SizedBox(width: 10),
                           Container(
-                            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+                            padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 3),
                             decoration: BoxDecoration(
-                              color: isSelected ? Colors.white.withValues(alpha: 0.2) : Colors.grey[200],
-                              borderRadius: BorderRadius.circular(12),
+                              color: isSelected ? Colors.white.withValues(alpha: 0.22) : const Color(0xFFF1F5F9),
+                              borderRadius: BorderRadius.circular(999),
                             ),
                             child: Text(
                               '${section['table_count'] ?? 0}',
                               style: TextStyle(
-                                color: isSelected ? Colors.white : Colors.grey[600],
-                                fontSize: 14,
-                                fontWeight: FontWeight.bold,
+                                color: isSelected ? Colors.white : const Color(0xFF64748B),
+                                fontSize: 13,
+                                fontWeight: FontWeight.w800,
                               ),
                             ),
                           ),
@@ -1913,8 +1957,9 @@ class _TablesScreenState extends State<TablesScreen> {
     final openedAt = table['ticket_opened_at'];
     final lastItemAt = table['last_item_at'];
     // 17 Tem 2026: masayı hangi kasa açtı (opened_by_device). null/boş ise satır render edilmez.
-    final openedByDeviceRaw = table['opened_by_device']?.toString();
-    final openedByDevice = (openedByDeviceRaw != null && openedByDeviceRaw.isNotEmpty) ? openedByDeviceRaw : null;
+    // 13 Ara 2026: "Web-xxxx" yerine "Web - <garson>" / "<kasa> - <garson>" (masa_acan_etiketi.dart).
+    final openedByDevice = masaAcanEtiketi(
+        table['opened_by_device']?.toString(), table['opened_by_waiter']?.toString());
     final paidRaw = table['paid_total'];
     final paidTotal = paidRaw is num ? paidRaw.toDouble() : double.tryParse(paidRaw?.toString() ?? '') ?? 0.0;
     final unpaidRaw = table['unpaid_total'];
@@ -1973,28 +2018,31 @@ class _TablesScreenState extends State<TablesScreen> {
           double fs(double base) => (base * scale).clamp(7.0, 48.0);
           double sp(double base) => (base * scale).clamp(1.0, 24.0);
 
+          // 13 Ara 2026 MODERN: renk ANLAMLARI aynen (bekleme yesil/sari/kirmizi, mutfaga gitmedi kirmizi
+          // cerceve, fis cikmadi turuncu cerceve); yalniz kose/golge/kenar yenilendi.
+          final golgeRengi = hasUnprinted
+              ? const Color(0xFFDC2626).withValues(alpha: 0.45)
+              : (hasPrintFailed
+                  ? const Color(0xFFF97316).withValues(alpha: 0.45)
+                  : (isOccupied ? tableBorder.withValues(alpha: 0.28) : Colors.black.withValues(alpha: 0.04)));
           return Container(
             decoration: BoxDecoration(
               gradient: isOccupied ? tableGradient : null,
               color: isOccupied ? null : Colors.white,
-              borderRadius: BorderRadius.circular(12),
+              borderRadius: BorderRadius.circular(16),
               border: Border.all(
                 color: hasUnprinted
                     ? const Color(0xFFDC2626)
                     : (hasPrintFailed
                         ? const Color(0xFFF97316)
-                        : (isOccupied ? tableBorder : Colors.grey[300]!)),
-                width: 2,
+                        : (isOccupied ? tableBorder : const Color(0xFFE2E8F0))),
+                width: (hasUnprinted || hasPrintFailed) ? 2.5 : 1.5,
               ),
               boxShadow: [
                 BoxShadow(
-                  color: hasUnprinted
-                      ? const Color(0xFFDC2626).withValues(alpha: 0.4)
-                      : (hasPrintFailed
-                          ? const Color(0xFFF97316).withValues(alpha: 0.4)
-                          : Colors.black.withValues(alpha: 0.05)),
-                  blurRadius: 4,
-                  offset: const Offset(0, 2),
+                  color: golgeRengi,
+                  blurRadius: isOccupied || hasUnprinted || hasPrintFailed ? 12 : 6,
+                  offset: const Offset(0, 4),
                 ),
               ],
             ),
@@ -2011,9 +2059,9 @@ class _TablesScreenState extends State<TablesScreen> {
                     tableNumber,
                     maxLines: 1,
                     style: TextStyle(
-                      color: isOccupied ? Colors.white : const Color(0xFF1F2937),
+                      color: isOccupied ? Colors.white : const Color(0xFF0F172A),
                       fontSize: fs(isOccupied ? 24 : 32),
-                      fontWeight: FontWeight.bold,
+                      fontWeight: FontWeight.w800,
                       height: 1.0,
                     ),
                   ),
@@ -2032,8 +2080,8 @@ class _TablesScreenState extends State<TablesScreen> {
                             ? const Color(0xFFF97316)
                             : (isOccupied
                                 ? Colors.white.withValues(alpha: 0.2)
-                                : Colors.grey[100])),
-                    borderRadius: BorderRadius.circular(12),
+                                : const Color(0xFFF1F5F9))),
+                    borderRadius: BorderRadius.circular(999),
                   ),
                   child: FittedBox(
                     fit: BoxFit.scaleDown,
@@ -2045,7 +2093,7 @@ class _TablesScreenState extends State<TablesScreen> {
                       style: TextStyle(
                         color: (hasUnprinted || hasPrintFailed || isOccupied)
                             ? Colors.white
-                            : Colors.grey[600],
+                            : const Color(0xFF94A3B8),
                         fontSize: fs(isOccupied ? 10 : 12),
                         fontWeight: FontWeight.w600,
                       ),
@@ -2101,7 +2149,7 @@ class _TablesScreenState extends State<TablesScreen> {
                   FittedBox(
                     fit: BoxFit.scaleDown,
                     child: Text(
-                      'Kasa: $openedByDevice',
+                      openedByDevice,
                       maxLines: 1,
                       style: TextStyle(
                         color: Colors.white.withValues(alpha: 0.9),
@@ -2165,14 +2213,14 @@ class _TablesScreenState extends State<TablesScreen> {
   Widget _buildStatusLegend(ThemeProvider theme) {
     // Bekleme threshold'una gore aciklama (0-10 yesil, 10-20 sari, 20+ kirmizi)
     return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 24, vertical: 12),
-      decoration: BoxDecoration(
+      padding: const EdgeInsets.symmetric(horizontal: 24, vertical: 10),
+      decoration: const BoxDecoration(
         color: Colors.white,
-        border: Border(top: BorderSide(color: Colors.grey[200]!)),
+        border: Border(top: BorderSide(color: Color(0xFFE2E8F0))),
       ),
       child: Wrap(
         alignment: WrapAlignment.center,
-        spacing: 24,
+        spacing: 10,
         runSpacing: 8,
         children: [
           _buildLegendItem('Bos', _emptyCount, Colors.grey[300]!),
@@ -2186,27 +2234,32 @@ class _TablesScreenState extends State<TablesScreen> {
   }
 
   Widget _buildLegendItem(String label, int? count, Color color) {
-    return Row(
-      mainAxisSize: MainAxisSize.min,
-      children: [
-        Container(
-          width: 14,
-          height: 14,
-          decoration: BoxDecoration(
-            color: color,
-            borderRadius: BorderRadius.circular(4),
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+      decoration: BoxDecoration(
+        color: const Color(0xFFF8FAFC),
+        borderRadius: BorderRadius.circular(999),
+        border: Border.all(color: const Color(0xFFE2E8F0)),
+      ),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Container(
+            width: 10,
+            height: 10,
+            decoration: BoxDecoration(color: color, shape: BoxShape.circle),
           ),
-        ),
-        const SizedBox(width: 6),
-        Text(
-          count == null ? label : '$label: $count',
-          style: TextStyle(
-            color: Colors.grey[700],
-            fontSize: 13,
-            fontWeight: FontWeight.w500,
+          const SizedBox(width: 7),
+          Text(
+            count == null ? label : '$label: $count',
+            style: const TextStyle(
+              color: Color(0xFF334155),
+              fontSize: 13,
+              fontWeight: FontWeight.w600,
+            ),
           ),
-        ),
-      ],
+        ],
+      ),
     );
   }
 

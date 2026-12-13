@@ -600,10 +600,15 @@ class _TicketModalState extends State<TicketModal> {
       if (ticketId == null) throw Exception('Ticket ID is null');
 
       print('[TicketModal] voidTicket: ticketId=$ticketId, isOffline=$isOffline');
-      await widget.apiService.voidTicket(
+      final iptalSonuc = await widget.apiService.voidTicket(
         ticketId: ticketId,
         waiterId: _waiterId,
       );
+      // 1.7.15: sunucu reddi "iptal edildi" diye gosterilmesin.
+      if (iptalSonuc['success'] != true) {
+        _showError('Adisyon iptal edilemedi: ${iptalSonuc['error'] ?? 'bilinmeyen hata'}');
+        return;
+      }
       _showSuccess('Adisyon iptal edildi');
       widget.onClose();
     } catch (e) {

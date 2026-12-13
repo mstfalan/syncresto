@@ -8,6 +8,7 @@ import 'package:dio/io.dart';
 import 'package:flutter/foundation.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'local_db_service.dart';
+import 'kuyruk_hata_sinifi.dart'; // 13 Ara 2026: suruyorUrunKaydiSayaci
 import 'connectivity_service.dart';
 import 'ikram_rules.dart';
 import 'sync_service.dart';
@@ -61,6 +62,8 @@ class ApiService {
 
   ApiService() {
     _initDio();
+    // 13 Ara 2026 (K2/Fable 5): kuyruktaki kapanis, kaydi suren ekleme bitmeden gonderilmesin.
+    suruyorUrunKaydiSayaci = () => _suruyorUrunKayitlari.length;
   }
 
   void _initDio() {
@@ -798,6 +801,26 @@ class ApiService {
         // Ag hatasi / zaman asimi / 5xx / 404 -> asagidaki cevrimdisi yol (bugunku davranis). Tartisiz
         // kalemde bu dal HIC calismaz.
         final sc = e.response?.statusCode;
+        // 13 Ara 2026 denetim (K2 senaryo B): 404 = sunucuda ACIK adisyon yok. Adisyon baska kasada/Web POS'ta
+        // kapatildiysa kalemi kuyruga atmak, tekrar oynatmada KAPALI (odenmis) adisyona yazdiriyordu (P3 200303).
+        // Yalniz sunucu kimligi bilinen (aynalanmis) adisyonda masaya sorulur; masada bu adisyon artik acik
+        // degilse eklenmez, kasiyere soylenir. Soru basarisizsa / yerel kimlikse (sahte cevrimdisi) eski yol.
+        if (sc == 404) {
+          try {
+            if (await _adisyonBaskaYerdeKapandi(ticketId)) {
+              _logService.warning(LogType.action, 'Kapali adisyona urun eklenmedi (404)', details: {
+                'ticket_id': ticketId,
+                'product_name': productName,
+              });
+              return {
+                'success': false,
+                'error': 'Bu hesap başka bir kasada kapatılmış ya da iptal edilmiş. Ürün eklenmedi; masayı yeniden açın.',
+                'code': 'adisyon_kapali',
+                'status': 404,
+              };
+            }
+          } catch (_) {}
+        }
         if (weighAmount != null && (sc == 400 || sc == 403 || sc == 409)) {
           final d = e.response?.data;
           return {
@@ -871,6 +894,38 @@ class ApiService {
     } finally {
       _suruyorUrunKayitlari.remove(kayitIzi.future);
       if (!kayitIzi.isCompleted) kayitIzi.complete();
+    }
+  }
+
+  /// 13 Ara 2026 denetim (K2): [ticketId] sunucu kimligiyle aynalanmis bir adisyonsa ve masasinda artik
+  /// bu adisyon ACIK degilse true. Emin olunamayan her durumda (yerel kimlik, masa yok, ag hatasi, 5xx) false
+  /// -> cagiran bugunku cevrimdisi yola devam eder (cevrimdisi davranisi degismez).
+  Future<bool> _adisyonBaskaYerdeKapandi(int ticketId) async {
+    // Fable 4c: cevrimdisi yol once YEREL kimlikle arar; henuz gitmemis yerel adisyonun local_id'si baska bir
+    // aynanin server_id'sine denk gelirse yanlis masa sorulup kalem dusmesin.
+    final yerel = await _localDb.getLocalTicket(ticketId);
+    if (yerel != null && yerel['server_id'] == null) return false;
+    final ayna = await _localDb.getLocalTicketByServerId(ticketId);
+    if (ayna == null) return false;
+    final masa = ayna['table_id'];
+    final masaId = masa is int ? masa : int.tryParse('${masa ?? ''}');
+    if (masaId == null) return false;
+    try {
+      final r = await _dio.get('/api/pos/tickets/table/$masaId',
+          options: Options(receiveTimeout: const Duration(seconds: 5), sendTimeout: const Duration(seconds: 5)));
+      // Fable 4a: yalniz uygulamanin JSON'u kabul edilir (proxy/captive portal HTML'i "adisyon yok" sayilmaz).
+      final d = r.data;
+      if (r.statusCode != 200 || d is! Map) return false;
+      if (!d.containsKey('ticket')) return false;
+      final t = d['ticket'];
+      if (t == null) return true; // masada acik adisyon yok
+      if (t is! Map) return false;
+      final acikId = t['id'] is int ? t['id'] as int : int.tryParse('${t['id']}');
+      return acikId != null && acikId != ticketId;
+    } on DioException {
+      // Sunucu "masada acik adisyon yok" icin 200 + {ticket:null} doner (tickets.js getByTable); 404 bu
+      // anlama GELMEZ (proxy/deploy/genel hata). Emin olunamayan her durumda eski yol (kuyruk).
+      return false;
     }
   }
 
@@ -1155,8 +1210,28 @@ class ApiService {
         : ticketId;
     final serverId = localTicket != null ? localTicket['server_id'] as int? : null;
 
+    // 13 Ara 2026 denetim (K2): kaydi suren urun eklemeleri bitmeden kapanis/iptal GITMEZ; bu adisyonun kuyrukta
+    // bekleyen kalem kaydi varsa dogrudan sunucuya degil KUYRUK yoluna verilir (bagimlilik zinciri kalemleri
+    // once gonderir). Aksi halde sunucu adisyonu eksik tutarla kapatip gec gelen kalemi kapali adisyona yaziyordu
+    // (P6 193493: 135 TL nakit satis final_total=0). Cevrimdisinda davranis degismez (zaten kuyruk yolu).
+    await bekleyenUrunKayitlariniBekle();
+    var kuyruktaKalemVar = false;
+    if (localTicket != null) {
+      try {
+        // Fable 5: 20 sn bekleme dolup ekleme hala suruyorsa da kuyruk yolu (sync kapisi sayaca bakar).
+        kuyruktaKalemVar = bekleyenUrunKaydi > 0 || await _localDb.bekleyenKalemKaydiVar(resolvedLocalId);
+      } catch (_) {}
+      if (kuyruktaKalemVar) {
+        _logService.logAction('Kapanis kuyruga verildi: bekleyen kalem kaydi var', details: {
+          'local_ticket_id': resolvedLocalId,
+          'server_id': serverId,
+        });
+      }
+    }
+
+
     // ONLINE + (saf server ticket VEYA cache'lenmis sync edilmis) -> direkt backend POST
-    if (_connectivity.isOnline && (localTicket == null || serverId != null)) {
+    if (_connectivity.isOnline && !kuyruktaKalemVar && (localTicket == null || serverId != null)) {
       final realTicketId = serverId ?? ticketId;
       try {
         final response = await _dio.post('/api/pos/tickets/$realTicketId/close', data: {
@@ -1258,9 +1333,29 @@ class ApiService {
         : ticketId;
     final serverId = localTicket != null ? localTicket['server_id'] as int? : null;
 
+    // 13 Ara 2026 denetim (K2): kaydi suren urun eklemeleri bitmeden kapanis/iptal GITMEZ; bu adisyonun kuyrukta
+    // bekleyen kalem kaydi varsa dogrudan sunucuya degil KUYRUK yoluna verilir (bagimlilik zinciri kalemleri
+    // once gonderir). Aksi halde sunucu adisyonu eksik tutarla kapatip gec gelen kalemi kapali adisyona yaziyordu
+    // (P6 193493: 135 TL nakit satis final_total=0). Cevrimdisinda davranis degismez (zaten kuyruk yolu).
+    await bekleyenUrunKayitlariniBekle();
+    var kuyruktaKalemVar = false;
+    if (localTicket != null) {
+      try {
+        // Fable 5: 20 sn bekleme dolup ekleme hala suruyorsa da kuyruk yolu (sync kapisi sayaca bakar).
+        kuyruktaKalemVar = bekleyenUrunKaydi > 0 || await _localDb.bekleyenKalemKaydiVar(resolvedLocalId);
+      } catch (_) {}
+      if (kuyruktaKalemVar) {
+        _logService.logAction('Iptal kuyruga verildi: bekleyen kalem kaydi var', details: {
+          'local_ticket_id': resolvedLocalId,
+          'server_id': serverId,
+        });
+      }
+    }
+
+
     // ONLINE + (saf server ticket VEYA lokal cache'i sync edilmis ticket) -> direkt backend'e POST
     // Bu sayede log'a dusuyor, panel anlik gosteriyor, sebep dogru kayit oluyor.
-    if (_connectivity.isOnline && (localTicket == null || serverId != null)) {
+    if (_connectivity.isOnline && !kuyruktaKalemVar && (localTicket == null || serverId != null)) {
       final realTicketId = serverId ?? ticketId;
       try {
         final response = await _dio.post('/api/pos/tickets/$realTicketId/void', data: {
@@ -1291,7 +1386,10 @@ class ApiService {
       } on DioException catch (e) {
         print('[API] Online voidTicket basarisiz: ${e.message}');
         _logService.error(LogType.error, 'Adisyon iptal hatasi', error: e, details: {'ticket_id': realTicketId});
-        return {'success': false, 'error': e.message};
+        // 1.7.15: sunucunun Turkce gerekcesi (or. 409 "Kapanmis adisyon kasadan iptal edilemez") ekrana gitsin.
+        final govde = e.response?.data;
+        final sunucuMesaji = (govde is Map && govde['error'] != null) ? govde['error'].toString() : null;
+        return {'success': false, 'error': sunucuMesaji ?? e.message, 'status': e.response?.statusCode};
       }
     }
 
@@ -1863,6 +1961,13 @@ class ApiService {
       return Map<String, dynamic>.from(response.data);
     } catch (e) {
       print('[API] applyDiscount error: $e');
+      // 1.7.15: sunucu reddinde (400 sinir / 409 kapali adisyon) gerekce ekrana gitsin.
+      if (e is DioException) {
+        final govde = e.response?.data;
+        if (govde is Map && govde['error'] != null) {
+          return {'success': false, 'error': govde['error'].toString(), 'status': e.response?.statusCode};
+        }
+      }
       return {'success': false, 'error': e.toString()};
     }
   }

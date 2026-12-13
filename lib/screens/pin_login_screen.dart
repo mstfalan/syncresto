@@ -767,29 +767,39 @@ class _PinLoginScreenState extends State<PinLoginScreen>
     );
   }
 
+  // 13 Ara 2026 MODERN: cam gorunumlu hap (yari saydam + ince kenar + renkli nokta).
   Widget _statusChip({required IconData icon, required String label, required Color color}) {
     return Container(
       padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 9),
       decoration: BoxDecoration(
-        color: Colors.white.withOpacity(0.15),
+        color: Colors.white.withOpacity(0.10),
         borderRadius: BorderRadius.circular(999),
-        border: Border.all(color: Colors.white.withOpacity(0.25)),
+        border: Border.all(color: Colors.white.withOpacity(0.18)),
       ),
       child: Row(
         mainAxisSize: MainAxisSize.min,
         children: [
-          Icon(icon, color: color, size: 16),
+          Container(
+            width: 8, height: 8,
+            decoration: BoxDecoration(
+              color: color,
+              shape: BoxShape.circle,
+              boxShadow: [BoxShadow(color: color.withOpacity(0.6), blurRadius: 8)],
+            ),
+          ),
           const SizedBox(width: 8),
+          Icon(icon, color: Colors.white.withOpacity(0.85), size: 16),
+          const SizedBox(width: 6),
           Text(
             label,
-            style: const TextStyle(color: Colors.white, fontSize: 13, fontWeight: FontWeight.w500),
+            style: const TextStyle(color: Colors.white, fontSize: 13, fontWeight: FontWeight.w600),
           ),
         ],
       ),
     );
   }
 
-  // Masa özeti kutusu (Toplam / Boş) — marka temasıyla uyumlu yarı-saydam kart.
+  // Masa ozeti kutusu — cam kart: buyuk rakam, kucuk BUYUK HARF etiket, renkli serit.
   Widget _tableStatBox({
     required String label,
     required int value,
@@ -797,38 +807,53 @@ class _PinLoginScreenState extends State<PinLoginScreen>
     Color accent = Colors.white,
   }) {
     return Container(
-      width: 130,
-      padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 14),
+      width: 148,
+      padding: const EdgeInsets.fromLTRB(18, 16, 18, 16),
       decoration: BoxDecoration(
-        color: Colors.white.withOpacity(0.12),
-        borderRadius: BorderRadius.circular(16),
-        border: Border.all(color: Colors.white.withOpacity(0.2)),
+        gradient: LinearGradient(
+          begin: Alignment.topLeft,
+          end: Alignment.bottomRight,
+          colors: [Colors.white.withOpacity(0.16), Colors.white.withOpacity(0.06)],
+        ),
+        borderRadius: BorderRadius.circular(20),
+        border: Border.all(color: Colors.white.withOpacity(0.20)),
       ),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
           Row(
             children: [
-              Icon(icon, color: accent.withOpacity(0.85), size: 18),
-              const SizedBox(width: 6),
-              Text(
-                '$value',
-                style: TextStyle(
-                  color: accent,
-                  fontSize: 30,
-                  fontWeight: FontWeight.w700,
-                  height: 1,
+              Container(
+                padding: const EdgeInsets.all(6),
+                decoration: BoxDecoration(
+                  color: accent.withOpacity(0.18),
+                  borderRadius: BorderRadius.circular(10),
                 ),
+                child: Icon(icon, color: accent, size: 16),
               ),
+              const Spacer(),
+              Container(width: 6, height: 6, decoration: BoxDecoration(color: accent, shape: BoxShape.circle)),
             ],
+          ),
+          const SizedBox(height: 12),
+          Text(
+            '$value',
+            style: const TextStyle(
+              color: Colors.white,
+              fontSize: 34,
+              fontWeight: FontWeight.w800,
+              height: 1,
+              letterSpacing: -0.5,
+            ),
           ),
           const SizedBox(height: 6),
           Text(
-            label,
+            label.toUpperCase(),
             style: TextStyle(
-              color: Colors.white.withOpacity(0.7),
-              fontSize: 12,
-              fontWeight: FontWeight.w500,
+              color: Colors.white.withOpacity(0.65),
+              fontSize: 11,
+              fontWeight: FontWeight.w700,
+              letterSpacing: 0.8,
             ),
           ),
         ],
@@ -838,6 +863,8 @@ class _PinLoginScreenState extends State<PinLoginScreen>
 
   // ==================== SAG PIN KARTI ====================
   Widget _buildPinCard(ThemeProvider theme, String keyName) {
+    final hata = _errorMessage != null;
+    final primary = theme.primaryColor;
     return AnimatedBuilder(
       animation: _shakeCtrl,
       builder: (context, child) {
@@ -847,138 +874,155 @@ class _PinLoginScreenState extends State<PinLoginScreen>
         return Transform.translate(offset: Offset(dx, 0), child: child);
       },
       child: Container(
-        width: 420,
-        padding: const EdgeInsets.all(28),
+        width: 404,
+        padding: const EdgeInsets.fromLTRB(32, 32, 32, 20),
         decoration: BoxDecoration(
-          color: Colors.white,
-          borderRadius: BorderRadius.circular(24),
+          color: Colors.white.withOpacity(0.97),
+          borderRadius: BorderRadius.circular(32),
+          border: Border.all(color: Colors.white.withOpacity(0.7), width: 1.5),
           boxShadow: [
-            BoxShadow(
-              color: Colors.black.withOpacity(0.10),
-              blurRadius: 24,
-              offset: const Offset(0, 12),
-            ),
+            BoxShadow(color: Colors.black.withOpacity(0.18), blurRadius: 48, offset: const Offset(0, 24)),
+            BoxShadow(color: Colors.black.withOpacity(0.06), blurRadius: 8, offset: const Offset(0, 2)),
           ],
         ),
         child: Column(
           mainAxisSize: MainAxisSize.min,
           children: [
-            // SyncResto urun logosu (asset) — beyaz kart uzerinde net. Musteri logosu SOL panelde.
+            // SyncResto urun logosu HER ZAMAN ustte ve gorunur (Mustafa 13 Ara). Musteri logosu SOL panelde.
             Image.asset(
               'assets/images/logo.png',
-              width: 180, height: 60, fit: BoxFit.contain,
+              width: 190, height: 62, fit: BoxFit.contain,
             ),
-            const SizedBox(height: 24),
+            const SizedBox(height: 18),
 
             const Text(
               'GİRİŞ', // 8 Eyl 2026 (Mustafa): 'Garson Girişi' degil, sadece GİRİŞ
               style: TextStyle(
-                fontSize: 24,
-                fontWeight: FontWeight.bold,
-                color: Color(0xFF1F2937),
+                fontSize: 22,
+                fontWeight: FontWeight.w800,
+                letterSpacing: 2,
+                color: Color(0xFF0F172A),
               ),
             ),
-            const SizedBox(height: 8),
-            Text(
-              '4 Haneli PIN Kodunuzu Giriniz',
-              style: TextStyle(fontSize: 14, color: Colors.grey[600]),
+            const SizedBox(height: 6),
+            const Text(
+              '4 haneli PIN kodunuzu girin',
+              style: TextStyle(fontSize: 14, color: Color(0xFF64748B), fontWeight: FontWeight.w500),
             ),
-            const SizedBox(height: 24),
+            const SizedBox(height: 26),
 
-            if (_errorMessage != null) ...[
-              Container(
-                padding: const EdgeInsets.all(12),
-                decoration: BoxDecoration(
-                  color: const Color(0xFFFEE2E2),
-                  borderRadius: BorderRadius.circular(12),
-                ),
-                child: Row(
-                  mainAxisAlignment: MainAxisAlignment.center,
-                  children: [
-                    const Icon(Icons.error_outline, color: Color(0xFFDC2626), size: 20),
-                    const SizedBox(width: 8),
-                    Flexible(
-                      child: Text(
-                        _errorMessage!,
-                        style: const TextStyle(color: Color(0xFFDC2626), fontSize: 14),
-                      ),
-                    ),
-                  ],
-                ),
-              ),
-              const SizedBox(height: 16),
-            ],
-
-            // PIN dots
+            // PIN noktalari — dolunca buyuyen yuvarlaklar; hatada kirmizi.
             Row(
               mainAxisAlignment: MainAxisAlignment.center,
               children: List.generate(4, (index) {
                 final filled = index < _pin.length;
+                final renk = hata ? const Color(0xFFDC2626) : primary;
                 return AnimatedContainer(
-                  duration: const Duration(milliseconds: 150),
-                  curve: Curves.easeOut,
-                  width: 50,
-                  height: 50,
-                  margin: const EdgeInsets.symmetric(horizontal: 6),
+                  duration: const Duration(milliseconds: 180),
+                  curve: Curves.easeOutBack,
+                  width: filled ? 20 : 16,
+                  height: filled ? 20 : 16,
+                  margin: const EdgeInsets.symmetric(horizontal: 11),
                   decoration: BoxDecoration(
-                    color: filled ? theme.primaryColor : const Color(0xFFF3F4F6),
-                    borderRadius: BorderRadius.circular(12),
+                    color: filled ? renk : Colors.transparent,
+                    shape: BoxShape.circle,
                     border: Border.all(
-                      color: filled ? theme.primaryColor : const Color(0xFFE5E7EB),
+                      color: filled ? renk : (hata ? const Color(0xFFFCA5A5) : const Color(0xFFCBD5E1)),
                       width: 2,
                     ),
-                  ),
-                  child: Center(
-                    child: filled
-                        ? const Icon(Icons.circle, color: Colors.white, size: 16)
-                        : null,
+                    boxShadow: filled ? [BoxShadow(color: renk.withOpacity(0.35), blurRadius: 10)] : null,
                   ),
                 );
               }),
             ),
-            const SizedBox(height: 24),
+            const SizedBox(height: 18),
+
+            // Hata satiri (yer tutar: kart boyu oynamasin)
+            SizedBox(
+              height: 34,
+              child: AnimatedSwitcher(
+                duration: const Duration(milliseconds: 180),
+                child: hata
+                    ? Container(
+                        key: const ValueKey('hata'),
+                        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 7),
+                        decoration: BoxDecoration(
+                          color: const Color(0xFFFEF2F2),
+                          borderRadius: BorderRadius.circular(999),
+                          border: Border.all(color: const Color(0xFFFECACA)),
+                        ),
+                        child: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            const Icon(Icons.error_outline_rounded, color: Color(0xFFDC2626), size: 16),
+                            const SizedBox(width: 6),
+                            Flexible(
+                              child: Text(
+                                _errorMessage!,
+                                overflow: TextOverflow.ellipsis,
+                                style: const TextStyle(color: Color(0xFFB91C1C), fontSize: 13, fontWeight: FontWeight.w600),
+                              ),
+                            ),
+                          ],
+                        ),
+                      )
+                    : const SizedBox.shrink(key: ValueKey('bos')),
+              ),
+            ),
+            const SizedBox(height: 10),
 
             if (_isLoading)
-              CircularProgressIndicator(color: theme.primaryColor)
+              SizedBox(
+                height: 120,
+                child: Center(child: CircularProgressIndicator(color: primary)),
+              )
             else
               _buildNumpad(),
 
-            const SizedBox(height: 20),
-
-            // Klavye ipucu
+            const SizedBox(height: 18),
             Text(
               'Klavyeden rakam tuşlarını da kullanabilirsiniz',
               textAlign: TextAlign.center,
               style: TextStyle(fontSize: 11, color: Colors.grey[400]),
             ),
             const SizedBox(height: 16),
+            Container(height: 1, color: const Color(0xFFF1F5F9)),
+            const SizedBox(height: 14),
 
-            // Baglanti/key bilgisi
-            Container(
-              padding: const EdgeInsets.all(12),
-              decoration: BoxDecoration(
-                color: theme.primaryColor.withValues(alpha: 0.1),
-                borderRadius: BorderRadius.circular(12),
-              ),
-              child: Row(
-                mainAxisAlignment: MainAxisAlignment.center,
-                children: [
-                  Icon(
-                    _isOnline ? Icons.check_circle : Icons.cloud_off,
-                    color: _isOnline ? theme.primaryColor : const Color(0xFF94A3B8),
-                    size: 16,
+            // Alt serit: kasa adi + baglanti noktasi
+            Row(
+              mainAxisAlignment: MainAxisAlignment.center,
+              children: [
+                Container(
+                  padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+                  decoration: BoxDecoration(
+                    color: const Color(0xFFF8FAFC),
+                    borderRadius: BorderRadius.circular(999),
+                    border: Border.all(color: const Color(0xFFE2E8F0)),
                   ),
-                  const SizedBox(width: 8),
-                  Text(
-                    keyName,
-                    style: TextStyle(
-                      color: theme.primaryColor,
-                      fontSize: 14,
-                      fontWeight: FontWeight.w500,
-                    ),
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Container(
+                        width: 7, height: 7,
+                        decoration: BoxDecoration(
+                          color: _isOnline ? const Color(0xFF22C55E) : const Color(0xFF94A3B8),
+                          shape: BoxShape.circle,
+                        ),
+                      ),
+                      const SizedBox(width: 6),
+                      ConstrainedBox(
+                        constraints: const BoxConstraints(maxWidth: 170),
+                        child: Text(
+                          keyName,
+                          overflow: TextOverflow.ellipsis,
+                          style: const TextStyle(color: Color(0xFF334155), fontSize: 12, fontWeight: FontWeight.w600),
+                        ),
+                      ),
+                    ],
                   ),
-                ],
-              ),
+                ),
+              ],
             ),
           ],
         ),
@@ -1045,7 +1089,7 @@ class _PinLoginScreenState extends State<PinLoginScreen>
             _buildNumButton('3'),
           ],
         ),
-        const SizedBox(height: 16),
+        const SizedBox(height: 12),
         Row(
           mainAxisSize: MainAxisSize.min,
           mainAxisAlignment: MainAxisAlignment.center,
@@ -1055,7 +1099,7 @@ class _PinLoginScreenState extends State<PinLoginScreen>
             _buildNumButton('6'),
           ],
         ),
-        const SizedBox(height: 16),
+        const SizedBox(height: 12),
         Row(
           mainAxisSize: MainAxisSize.min,
           mainAxisAlignment: MainAxisAlignment.center,
@@ -1065,14 +1109,14 @@ class _PinLoginScreenState extends State<PinLoginScreen>
             _buildNumButton('9'),
           ],
         ),
-        const SizedBox(height: 16),
+        const SizedBox(height: 12),
         Row(
           mainAxisSize: MainAxisSize.min,
           mainAxisAlignment: MainAxisAlignment.center,
           children: [
-            _buildActionButton('C', Colors.orange, _clearPin),
+            _buildActionButton('C', const Color(0xFFF59E0B), _clearPin),
             _buildNumButton('0'),
-            _buildActionButton(null, Colors.red, _deleteDigit, icon: Icons.backspace),
+            _buildActionButton(null, const Color(0xFF64748B), _deleteDigit, icon: Icons.backspace_outlined),
           ],
         ),
       ],
@@ -1081,19 +1125,20 @@ class _PinLoginScreenState extends State<PinLoginScreen>
   }
 
   Widget _buildNumButton(String digit) {
-    // POS dokunmatik ekranlar için 92x74. _PressableKey: basinca scale-down geri bildirimi.
+    // POS dokunmatik ekranlar icin 88x68. _PressableKey: basinca kuculme + fareyle vurgulama.
     return Padding(
-      padding: const EdgeInsets.symmetric(horizontal: 8),
+      padding: const EdgeInsets.symmetric(horizontal: 6),
       child: _PressableKey(
         onTap: () => _addDigit(digit),
-        color: const Color(0xFFF3F4F6),
+        color: Colors.white,
+        kenarli: true,
         child: Center(
           child: Text(
             digit,
             style: const TextStyle(
-              fontSize: 32,
-              fontWeight: FontWeight.w700,
-              color: Color(0xFF1F2937),
+              fontSize: 30,
+              fontWeight: FontWeight.w600,
+              color: Color(0xFF0F172A),
             ),
           ),
         ),
@@ -1103,17 +1148,17 @@ class _PinLoginScreenState extends State<PinLoginScreen>
 
   Widget _buildActionButton(String? label, Color color, VoidCallback onPressed, {IconData? icon}) {
     return Padding(
-      padding: const EdgeInsets.symmetric(horizontal: 8),
+      padding: const EdgeInsets.symmetric(horizontal: 6),
       child: _PressableKey(
         onTap: onPressed,
-        color: color.withOpacity(0.12),
+        color: color.withOpacity(0.10),
         child: Center(
           child: icon != null
-              ? Icon(icon, size: 28, color: color)
+              ? Icon(icon, size: 26, color: color)
               : Text(
                   label!,
                   style: TextStyle(
-                    fontSize: 26,
+                    fontSize: 24,
                     fontWeight: FontWeight.w700,
                     color: color,
                   ),
@@ -1129,7 +1174,8 @@ class _PressableKey extends StatefulWidget {
   final VoidCallback onTap;
   final Color color;
   final Widget child;
-  const _PressableKey({required this.onTap, required this.color, required this.child});
+  final bool kenarli;
+  const _PressableKey({required this.onTap, required this.color, required this.child, this.kenarli = false});
 
   @override
   State<_PressableKey> createState() => _PressableKeyState();
@@ -1137,23 +1183,44 @@ class _PressableKey extends StatefulWidget {
 
 class _PressableKeyState extends State<_PressableKey> {
   bool _down = false;
+  bool _hover = false;
 
   @override
   Widget build(BuildContext context) {
-    return AnimatedScale(
-      scale: _down ? 0.92 : 1.0,
-      duration: const Duration(milliseconds: 80),
-      curve: Curves.easeOut,
-      child: Material(
-        color: widget.color,
-        borderRadius: BorderRadius.circular(14),
-        child: InkWell(
-          onTap: widget.onTap,
-          onTapDown: (_) => setState(() => _down = true),
-          onTapUp: (_) => setState(() => _down = false),
-          onTapCancel: () => setState(() => _down = false),
-          borderRadius: BorderRadius.circular(14),
-          child: SizedBox(width: 92, height: 74, child: widget.child),
+    return MouseRegion(
+      onEnter: (_) => setState(() => _hover = true),
+      onExit: (_) => setState(() => _hover = false),
+      child: AnimatedScale(
+        scale: _down ? 0.93 : 1.0,
+        duration: const Duration(milliseconds: 80),
+        curve: Curves.easeOut,
+        child: AnimatedContainer(
+          duration: const Duration(milliseconds: 120),
+          decoration: BoxDecoration(
+            borderRadius: BorderRadius.circular(20),
+            border: widget.kenarli
+                ? Border.all(color: _hover ? const Color(0xFFCBD5E1) : const Color(0xFFE2E8F0))
+                : null,
+            boxShadow: widget.kenarli
+                ? [BoxShadow(
+                    color: Colors.black.withOpacity(_down ? 0.02 : (_hover ? 0.08 : 0.05)),
+                    blurRadius: _hover ? 12 : 6,
+                    offset: Offset(0, _down ? 1 : 3),
+                  )]
+                : null,
+          ),
+          child: Material(
+            color: _hover && widget.kenarli ? const Color(0xFFF8FAFC) : widget.color,
+            borderRadius: BorderRadius.circular(20),
+            child: InkWell(
+              onTap: widget.onTap,
+              onTapDown: (_) => setState(() => _down = true),
+              onTapUp: (_) => setState(() => _down = false),
+              onTapCancel: () => setState(() => _down = false),
+              borderRadius: BorderRadius.circular(20),
+              child: SizedBox(width: 88, height: 68, child: widget.child),
+            ),
+          ),
         ),
       ),
     );
@@ -1305,21 +1372,22 @@ class _BackdropPainter extends CustomPainter {
 
   @override
   void paint(Canvas canvas, Size size) {
-    final paint = Paint()..style = PaintingStyle.fill;
+    // 13 Ara 2026 MODERN: duz balon yerine kenari yumusak isik halkalari (radyal gecis).
     final circles = [
-      [0.15 + 0.05 * sin(t * 2 * pi), 0.28, 0.30, 0.05],
-      [0.5 + 0.04 * cos(t * 2 * pi), 0.15 + 0.05 * sin(t * 2 * pi + 2), 0.26, 0.045],
-      [0.82, 0.35 + 0.06 * cos(t * 2 * pi), 0.34, 0.05],
-      [0.35 + 0.05 * sin(t * 2 * pi + 1), 0.82, 0.30, 0.045],
-      [0.9 + 0.03 * sin(t * 2 * pi), 0.85, 0.24, 0.04],
+      [0.12 + 0.05 * sin(t * 2 * pi), 0.22, 0.42, 0.16],
+      [0.52 + 0.04 * cos(t * 2 * pi), 0.10 + 0.05 * sin(t * 2 * pi + 2), 0.34, 0.10],
+      [0.86, 0.38 + 0.06 * cos(t * 2 * pi), 0.46, 0.14],
+      [0.32 + 0.05 * sin(t * 2 * pi + 1), 0.88, 0.40, 0.12],
+      [0.95 + 0.03 * sin(t * 2 * pi), 0.92, 0.30, 0.10],
     ];
     for (final c in circles) {
-      paint.color = Colors.white.withOpacity(c[3]);
-      canvas.drawCircle(
-        Offset(size.width * c[0], size.height * c[1]),
-        size.shortestSide * c[2],
-        paint,
-      );
+      final merkez = Offset(size.width * c[0], size.height * c[1]);
+      final r = size.shortestSide * c[2];
+      final paint = Paint()
+        ..shader = RadialGradient(
+          colors: [Colors.white.withOpacity(c[3]), Colors.white.withOpacity(0)],
+        ).createShader(Rect.fromCircle(center: merkez, radius: r));
+      canvas.drawCircle(merkez, r, paint);
     }
   }
 

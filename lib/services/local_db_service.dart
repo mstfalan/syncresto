@@ -2625,6 +2625,27 @@ class LocalDbService {
     return r.isNotEmpty ? r.first['id'] as int? : null;
   }
 
+  /// 13 Ara 2026 denetim (K2): bu lokal adisyonun kuyrukta bekleyen kalem kaydi (add/update/delete) var mi?
+  /// [oncekiSyncId] verilirse yalniz ondan ONCE kuyruga girenler sayilir (kapanis/iptal sync'inin kendi
+  /// sirasindan once eklenmis kalemler). failed/dead_letter sayilmaz (kalici olu kayit kapanisi kilitlemesin).
+  Future<bool> bekleyenKalemKaydiVar(int localTicketId, {int? oncekiSyncId}) async {
+    final db = await database;
+    final r = await db.rawQuery('''
+      SELECT 1 FROM sync_queue
+       WHERE action IN ('add_item','update_item','delete_item')
+         AND status IN ('pending','in_progress')
+         AND retry_count < max_retries
+         AND (payload LIKE ? OR payload LIKE ?)
+         ${oncekiSyncId != null ? 'AND id < ?' : ''}
+       LIMIT 1
+    ''', [
+      '%"local_ticket_id":$localTicketId,%',
+      '%"local_ticket_id":$localTicketId}%',
+      if (oncekiSyncId != null) oncekiSyncId,
+    ]);
+    return r.isNotEmpty;
+  }
+
   Future<void> closeLocalTicket({
     required int localTicketId,
     required String paymentMethod,
@@ -3015,6 +3036,13 @@ class LocalDbService {
   }
 
   // Sync işlemini hatalı işaretle
+  /// 13 Ara 2026 denetim (Y1): gecici (ag) hatasi — deneme hakki YEMEZ, durum 'pending' kalir, yalniz son
+  /// hata yazilir. Kalici hatalar markSyncFailed ile sayilir.
+  Future<void> markSyncGecici(int syncId, String error) async {
+    final db = await database;
+    await db.rawUpdate('UPDATE sync_queue SET error_message = ? WHERE id = ?', [error, syncId]);
+  }
+
   Future<void> markSyncFailed(int syncId, String error) async {
     final db = await database;
     await db.rawUpdate('''
@@ -4616,7 +4644,7 @@ class LocalDbService {
     // 🔴 Fable: eff_total = total>0 ise total, yoksa subtotal>0 ise subtotal, yoksa item'lardan hesapla.
     // Eski `total ?? subtotal` calismiyordu cunku SQLite DEFAULT'u 0.0 (NULL degil) -> ?? atlamiyordu.
     final openRows = await db.rawQuery('''
-      SELECT t.table_id AS table_id, t.opened_by_device AS opened_by_device,
+      SELECT t.table_id AS table_id, t.opened_by_device AS opened_by_device, t.waiter_name AS waiter_name,
              COALESCE(NULLIF(t.total,0), NULLIF(t.subtotal,0),
                (SELECT SUM(i.unit_price * i.quantity) FROM local_ticket_items i
                  WHERE i.local_ticket_id = t.local_id AND i.status != 'cancelled'), 0) AS eff_total
@@ -4645,10 +4673,13 @@ class LocalDbService {
       if (dev != null && dev.isNotEmpty) lanDeviceByTable[tid] = dev;
     }
     final selfDeviceByTable = <int, String>{};
+    final selfWaiterByTable = <int, String>{}; // 13 Ara 2026: masa kartinda "kasa - garson"
     for (final r in openRows) {
       final tid = r['table_id'] as int?;
       final dev = r['opened_by_device']?.toString();
       if (tid != null && dev != null && dev.isNotEmpty) selfDeviceByTable[tid] = dev;
+      final gar = r['waiter_name']?.toString();
+      if (tid != null && gar != null && gar.isNotEmpty) selfWaiterByTable[tid] = gar;
     }
 
     if (closedTableIds.isEmpty && openTableIds.isEmpty && openRows.isEmpty) {
@@ -4707,6 +4738,12 @@ class LocalDbService {
           (newTable['opened_by_device'] == null ||
               newTable['opened_by_device'].toString().isEmpty)) {
         newTable['opened_by_device'] = devName;
+      }
+      // 13 Ara 2026: acan garson (yalniz gosterim). Sunucu opened_by_waiter verdiyse o kalir.
+      final garAd = selfWaiterByTable[tableId];
+      if (garAd != null &&
+          (newTable['opened_by_waiter'] == null || newTable['opened_by_waiter'].toString().isEmpty)) {
+        newTable['opened_by_waiter'] = garAd;
       }
 
       return newTable;

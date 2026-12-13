@@ -64,7 +64,7 @@ class _PosErrorScreenState extends State<PosErrorScreen> {
       _busy = false;
       _note = moved == null
           ? 'Ayar dosyası bulunamadı. Uygulamayı kapatıp tekrar açın; sorun sürerse destek ile görüşün.'
-          : 'Ayarlar onarıldı. Uygulama kapanıyor, lütfen tekrar açın.';
+          : 'Ayarlar onarıldı. Uygulama kapanıyor; pencere kapandıktan sonra tekrar açın.';
     });
     if (moved != null) {
       await _kapat();

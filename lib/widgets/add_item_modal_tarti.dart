@@ -91,11 +91,16 @@ extension _TartiBarkod on _AddItemModalState {
   Widget _barkodAlaniWidget() {
     return Container(
       width: 190,
-      height: 38,
+      height: _kBaslikKontrolYuk, // 13 Ara 2026: arama / Duzenle / kapat ile ayni yukseklik ve hiza
+      alignment: Alignment.center,
       margin: const EdgeInsets.only(left: 10),
       decoration: BoxDecoration(
         color: Colors.white.withOpacity(0.2),
-        borderRadius: BorderRadius.circular(8),
+        borderRadius: BorderRadius.circular(12),
+      ),
+      // cerceve on katmanda: ic olcu arama kutusuyla AYNI kalir (yazi ayni hizada)
+      foregroundDecoration: BoxDecoration(
+        borderRadius: BorderRadius.circular(12),
         border: Border.all(color: Colors.white.withOpacity(0.75), width: 1.5),
       ),
       child: TextField(
@@ -105,13 +110,15 @@ extension _TartiBarkod on _AddItemModalState {
         keyboardType: TextInputType.none, // dokunmatikte ekran klavyesi acilmasin; okuyucu klavye gibi yazar
         maxLength: 512,
         style: const TextStyle(color: Colors.white, fontSize: 14),
+        textAlignVertical: TextAlignVertical.center,
         decoration: InputDecoration(
+          isDense: true,
           hintText: 'Barkod okutun',
           counterText: '',
           hintStyle: TextStyle(color: Colors.white.withOpacity(0.7), fontSize: 14),
           prefixIcon: Icon(Icons.qr_code_scanner, color: Colors.white.withOpacity(0.85), size: 20),
           border: InputBorder.none,
-          contentPadding: const EdgeInsets.symmetric(vertical: 10),
+          contentPadding: EdgeInsets.zero,
         ),
         onSubmitted: (v) {
           final kod = v.trim();
@@ -178,6 +185,7 @@ extension _TartiBarkod on _AddItemModalState {
 
   // ---------- okutma kuyrugu: art arda okutmalar SIRAYLA, hicbiri sessizce dusmez ----------
   void _okutmaEkle(String kod) {
+    if (_duzenlemedeOkutmaEngeli()) return; // 13 Ara 2026: dizilim duzenlenirken okutulan barkod urun EKLEMEZ
     final tid = widget.ticketId;
     final mesajci = ScaffoldMessenger.maybeOf(context); // ekran yeniden kurulsa da uyari gosterebilmek icin
     _okutmaBekleyen++;
@@ -205,8 +213,7 @@ extension _TartiBarkod on _AddItemModalState {
     void eklenmedi() {
       LogService().logAction('Okutma eklenmedi (ekran degisti)', details: {'kod': kod});
       try {
-        mesajci?.showSnackBar(SnackBar(
-            content: Text('Okutma eklenmedi (ekran değişti), tekrar okutun: $kod'), backgroundColor: Colors.red));
+        _posBildirimMesajciyla(mesajci, 'Okutma eklenmedi (ekran değişti), tekrar okutun: $kod', Colors.red);
       } catch (_) {}
     }
 
@@ -428,7 +435,7 @@ extension _TartiBarkod on _AddItemModalState {
       if (_sahiplikKapaniyor) return true;
       _sahiplikKapaniyor = true;
       LogService().logAction('Hizli satis adisyonu baska kasaya alinmis, ekran kapaniyor', details: {'acan': acan, 'bu_kasa': buKasa});
-      showDialog<void>(
+      _posDialog<void>(
         context: context,
         barrierDismissible: false,
         builder: (ctx) => AlertDialog(

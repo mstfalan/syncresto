@@ -1,6 +1,8 @@
+import 'dart:async'; // 13 Ara 2026: kisisel dizilim (surukleme sirasinda oto kaydirma zamanlayicisi)
 import 'dart:convert';
 import 'dart:io';
 import 'package:dio/dio.dart';   // 6 Agu 2026 — icerik kilidi (400) hatasini kullaniciya anlamli gostermek icin
+import 'package:flutter/gestures.dart'; // 13 Ara 2026: kisisel dizilim (fare/dokunma surukleme taniyicilari)
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart'; // 1.7.13: barkod okuyucu tus yakalama
 import 'package:provider/provider.dart';
@@ -23,9 +25,13 @@ import '../services/barkod_cozucu.dart';
 import '../services/barkod_tamponu.dart';
 import '../services/urun_arama.dart';
 import '../services/local_db_service.dart';
+import '../services/kisisel_dizilim.dart'; // 13 Ara 2026: bu bilgisayara ozel kategori/urun/dugme sirasi
 import 'tarti_penceresi.dart';
 
 part 'add_item_modal_tarti.dart';
+part 'add_item_modal_bildirim.dart'; // 13 Ara 2026: bildirim cubugu yalniz urun listesi alaninda
+part 'add_item_modal_dizilim.dart';
+part 'add_item_modal_stil.dart'; // 13 Ara 2026: yazi/bosluk/yaricap olcegi ve anlamli dugme renkleri // 13 Ara 2026: kisisel dizilim (Duzenle modu, surukle-birak)
 
 /// 3 Agu 2026 — YENI KALEM OTO-SECIM kurallari (saf; test/pos_oto_secim_test.dart dogrular).
 /// Mustafa: liste ters sirali (en yeni ustte) — o kalem ayni anda SECILI de gelsin.
@@ -133,6 +139,10 @@ class _AddItemModalState extends State<AddItemModal> {
   static bool _favIlkAcilisYapildi = false; // uygulama acilisindan sonraki ilk satis ekrani
   late final bool Function(KeyEvent) _barkodTusIsleyici = _barkodTus;
   void _yenile(VoidCallback f) => setState(f); // part dosyasi icin
+  // ---- 13 Ara 2026 KISISEL DIZILIM (mantik add_item_modal_dizilim.dart'ta). Yalniz bu bilgisayarda saklanir. ----
+  bool _duzenleModu = false; // acikken urun ekleme / odeme / fis / kapatma CALISMAZ, yalniz sira degisir
+  Map<String, List<String>> _dizilim = {};
+  final _DizilimSurukleme _surukleme = _DizilimSurukleme();
   // 1.7.13 gorunum: son eklenen satir ~1 sn hafif vurguyla gelir (kasiyer eklendigini gorsun). Yalniz gorsel.
   int? _vurguId;
   int _vurguSayac = 0;
@@ -247,6 +257,14 @@ class _AddItemModalState extends State<AddItemModal> {
     return raw[permission] == true;
   }
 
+  /// 13 Ara 2026: "Ekran Düzenle" (edit_layout) yetkisi. Dizilim yalniz bu bilgisayarda tutuldugu icin
+  /// cevrimdisinda da onbellekteki garson yetkisine bakilir (_hasPermission cevrimdisi listesine takilmaz).
+  /// Yetki verisi yoksa / anahtar yoksa KAPALI (varsayilan kapali, panelden acilir).
+  bool get _duzenleYetkisi {
+    final raw = widget.waiter?['permissions'];
+    return raw is Map && raw['edit_layout'] == true;
+  }
+
   @override
   void initState() {
     super.initState();
@@ -255,6 +273,9 @@ class _AddItemModalState extends State<AddItemModal> {
   }
 
   Future<void> _init() async {
+    // 13 Ara 2026: kisisel dizilim EN BASTA yuklenir (ag beklemeden): dugmeler/kategoriler ekran
+    // dokunulabilir olduktan SONRA yer degistirip parmagin altina baska dugme gelmesin.
+    await _dizilimYukle();
     try {
       await _imageCache.init();
       if (mounted) setState(() => _imageCacheReady = true);
@@ -283,6 +304,7 @@ class _AddItemModalState extends State<AddItemModal> {
   @override
   void dispose() {
     _tartiKapat();
+    _surukleme.durdur(); // 13 Ara 2026: oto kaydirma zamanlayicisi acik kalmasin
     _searchController.dispose();
     super.dispose();
   }
@@ -368,9 +390,11 @@ class _AddItemModalState extends State<AddItemModal> {
   }
 
   void _filterProducts() {
+    if (!mounted) return; // 13 Ara 2026: gec gelen cagri (dizilim yukleme) kapanmis ekranda setState yapmasin
     setState(() {
       // 1.7.13: favori kategorisi (paneldeki sirayla) + "yalniz urun adinda ara" + Turkce harf duyarsiz arama
-      _filteredProducts = _filtreKaynagi().where((p) {
+      // 13 Ara 2026: gercek kategori + arama bosken bu bilgisayarin kisisel urun sirasi uygulanir (_urunleriDiz)
+      _filteredProducts = _urunleriDiz(_filtreKaynagi().where((p) {
         if (!_kategoriUyar(p)) return false;
         if (_searchQuery.isNotEmpty) {
           if (!UrunArama.eslesir(p as Map, _searchQuery, yalnizAd: _yalnizAdAra)) return false;
@@ -378,7 +402,7 @@ class _AddItemModalState extends State<AddItemModal> {
         final isActive = p['is_active'] == 1 || p['is_active'] == true;
         if (!isActive) return false;
         return true;
-      }).toList();
+      }).toList());
     });
   }
 
@@ -396,6 +420,7 @@ class _AddItemModalState extends State<AddItemModal> {
   /// COMBO: urun combo_enabled + gecerli kural ise combo secim ekrani (kurala gore N/N+G varyant sec).
   /// Ayar 'variantOnTap' ACIK + urun VARYANTLI ise: once varyant dialogu ac, secilen varyantla ekle.
   Future<void> _addProductDirectly(Map<String, dynamic> product) async {
+    if (_duzenleModu) return; // 13 Ara 2026: dizilim duzenlenirken urun EKLENMEZ (kartlar zaten kilitli; ikinci emniyet)
     // GUNCEL kopya: kart eski render edilmis olabilir; _products taze combo_* tasir (arka plan sync).
     // Tiklama aninda id ile en guncel urunu al -> combo kurali GUNCEL uygulanir (eski kural kalmaz).
     final pid = _safeInt(product['id']);
@@ -547,10 +572,10 @@ class _AddItemModalState extends State<AddItemModal> {
     final varyantSayisi = (product['variants'] is List) ? (product['variants'] as List).length : 0;
     final _icerikSayisi = _urunIcerikleri(product).length;
 
-    return showDialog<String>(
+    return _posDialog<String>(
       context: context,
       builder: (ctx) => Dialog(
-        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(_St.yaricap)),
         child: Container(
           width: (varyantVar ? 1 : 0) + (icerikVar ? 1 : 0) + (comboVar ? 1 : 0) >= 3 ? 580 : 420,
           padding: const EdgeInsets.all(20),
@@ -558,12 +583,12 @@ class _AddItemModalState extends State<AddItemModal> {
             Row(children: [
               Expanded(
                 child: Text(productName,
-                    style: const TextStyle(fontSize: 17, fontWeight: FontWeight.bold)),
+                    style: const TextStyle(fontSize: _St.yaziM, fontWeight: FontWeight.bold)),
               ),
               IconButton(icon: const Icon(Icons.close), onPressed: () => Navigator.pop(ctx, null)),
             ]),
             Text('Nasıl eklensin?',
-                style: TextStyle(fontSize: 13, color: Colors.grey[600])),
+                style: TextStyle(fontSize: _St.yaziS, color: Colors.grey[600])),
             const SizedBox(height: 16),
             Row(children: [
               if (varyantVar) ...[
@@ -636,11 +661,11 @@ class _AddItemModalState extends State<AddItemModal> {
             Icon(ikon, size: 30, color: renk),
             const SizedBox(height: 8),
             Text(baslik,
-                style: TextStyle(fontSize: 15, fontWeight: FontWeight.bold, color: renk)),
+                style: TextStyle(fontSize: _St.yaziM, fontWeight: FontWeight.bold, color: renk)),
             const SizedBox(height: 4),
             Text(altYazi,
                 textAlign: TextAlign.center,
-                style: TextStyle(fontSize: 11.5, color: Colors.grey[700], height: 1.25)),
+                style: TextStyle(fontSize: _St.yaziXs, color: Colors.grey[700], height: 1.25)),
           ]),
         ),
       ),
@@ -704,7 +729,7 @@ class _AddItemModalState extends State<AddItemModal> {
       Row(children: [
         Icon(Icons.sticky_note_2_outlined, size: 15, color: Colors.grey[600]),
         const SizedBox(width: 5),
-        Text('Not', style: TextStyle(fontSize: 12, fontWeight: FontWeight.w700, color: Colors.grey[700])),
+        Text('Not', style: TextStyle(fontSize: _St.yaziXs, fontWeight: FontWeight.w700, color: Colors.grey[700])),
       ]),
       const SizedBox(height: 6),
       if (hazirNotlar.isNotEmpty) ...[
@@ -719,15 +744,15 @@ class _AddItemModalState extends State<AddItemModal> {
       ],
       TextField(
         controller: ctrl,
-        style: const TextStyle(fontSize: 13),
+        style: const TextStyle(fontSize: _St.yaziS),
         minLines: 1,
         maxLines: 2,
         decoration: InputDecoration(
           isDense: true,
           hintText: 'Serbest not (az pisisin, sogansiz...)',
-          hintStyle: TextStyle(fontSize: 12, color: Colors.grey[500]),
+          hintStyle: TextStyle(fontSize: _St.yaziXs, color: Colors.grey[500]),
           contentPadding: const EdgeInsets.symmetric(horizontal: 10, vertical: 9),
-          border: OutlineInputBorder(borderRadius: BorderRadius.circular(8)),
+          border: OutlineInputBorder(borderRadius: BorderRadius.circular(_St.yaricap)),
         ),
       ),
     ]);
@@ -748,7 +773,7 @@ class _AddItemModalState extends State<AddItemModal> {
           if (secili) ...[const Icon(Icons.check, size: 12, color: Colors.white), const SizedBox(width: 3)],
           Text(etiket,
               style: TextStyle(
-                  fontSize: 11.5,
+                  fontSize: _St.yaziXs,
                   fontWeight: FontWeight.w600,
                   color: secili ? Colors.white : Colors.grey[800])),
         ]),
@@ -843,7 +868,7 @@ class _AddItemModalState extends State<AddItemModal> {
         text: guncellenecekKalem == null ? '' : _mevcutSerbestNot(guncellenecekKalem));
     _notlariYukle(); // engellemez: pencere ANINDA acilir
 
-    final onay = await showDialog<bool>(
+    final onay = await _posDialog<bool>(
       context: context,
       builder: (ctx) => StatefulBuilder(builder: (ctx, setSt) {
         final toplamFark = secili.fold<double>(0, (t, v) => t + _variantModifier(v));
@@ -901,7 +926,7 @@ class _AddItemModalState extends State<AddItemModal> {
               Wrap(spacing: 6, runSpacing: 6, children: [
                 for (int i = 0; i < secili.length; i++)
                   InputChip(
-                    label: Text(secili[i]['name']?.toString() ?? '', style: const TextStyle(fontSize: 12)),
+                    label: Text(secili[i]['name']?.toString() ?? '', style: const TextStyle(fontSize: _St.yaziXs)),
                     onDeleted: () => setSt(() => secili.removeAt(i)),
                     deleteIcon: const Icon(Icons.close, size: 15),
                   ),
@@ -919,7 +944,7 @@ class _AddItemModalState extends State<AddItemModal> {
                           : '"1 Porsiyon" ile seçimsiz de eklenebilir')
                       : '${secili.length} seçim  •  ${toplam.toStringAsFixed(2)} TL',
                   style: TextStyle(
-                    fontSize: 13,
+                    fontSize: _St.yaziS,
                     fontWeight: FontWeight.w600,
                     color: secili.isEmpty ? Colors.grey[600] : Colors.green[800],
                   ),
@@ -1170,7 +1195,7 @@ class _AddItemModalState extends State<AddItemModal> {
       return true;
     }
 
-    final onay = await showDialog<bool>(
+    final onay = await _posDialog<bool>(
       context: context,
       builder: (ctx) => StatefulBuilder(builder: (ctx, setSt) {
         final toplam = toplamHesapla();
@@ -1190,10 +1215,10 @@ class _AddItemModalState extends State<AddItemModal> {
               padding: const EdgeInsets.only(top: 14, bottom: 6),
               child: Row(children: [
                 Flexible(child: Text(metin, overflow: TextOverflow.ellipsis,
-                    style: const TextStyle(fontSize: 14, fontWeight: FontWeight.bold))),
+                    style: const TextStyle(fontSize: _St.yaziS, fontWeight: FontWeight.bold))),
                 if (alt != null) ...[
                   const SizedBox(width: 6),
-                  Text(alt, style: TextStyle(fontSize: 11, color: Colors.grey[600])),
+                  Text(alt, style: TextStyle(fontSize: _St.yaziXs, color: Colors.grey[600])),
                 ],
               ]),
             );
@@ -1354,7 +1379,7 @@ class _AddItemModalState extends State<AddItemModal> {
         final _sekmeVar = (_varyantVarMi && altBolumler.isNotEmpty) || _comboVar;
 
         return Dialog(
-          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
+          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(_St.yaricap)),
           child: Container(
             width: _genislik,
             constraints: BoxConstraints(maxHeight: MediaQuery.of(ctx).size.height * 0.85),
@@ -1362,7 +1387,7 @@ class _AddItemModalState extends State<AddItemModal> {
             child: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.stretch, children: [
               Row(children: [
                 Expanded(child: Text(productName,
-                    style: const TextStyle(fontSize: 18, fontWeight: FontWeight.bold))),
+                    style: const TextStyle(fontSize: _St.yaziL, fontWeight: FontWeight.bold))),
                 IconButton(icon: const Icon(Icons.close), onPressed: () => Navigator.pop(ctx, false)),
               ]),
               // SEKME CUBUGU — sadece IKI taraf da doluysa cizilir.
@@ -1477,7 +1502,7 @@ class _AddItemModalState extends State<AddItemModal> {
               Row(children: [
                 Expanded(child: Text(
                   hazir ? '${toplam.toStringAsFixed(2)} TL' : 'Zorunlu seçim bekleniyor',
-                  style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold,
+                  style: TextStyle(fontSize: _St.yaziM, fontWeight: FontWeight.bold,
                       color: hazir ? Colors.green[800] : Colors.grey[600]),
                 )),
                 ElevatedButton(
@@ -1678,7 +1703,7 @@ class _AddItemModalState extends State<AddItemModal> {
             Icon(Icons.info_outline_rounded, size: 20, color: Colors.amber[800]),
             const SizedBox(width: 8),
             Text('Combo paketi ayrı fiyatlandırılır',
-                style: TextStyle(fontSize: 15, fontWeight: FontWeight.bold,
+                style: TextStyle(fontSize: _St.yaziM, fontWeight: FontWeight.bold,
                     color: Colors.amber[900])),
           ]),
           const SizedBox(height: 8),
@@ -1686,7 +1711,7 @@ class _AddItemModalState extends State<AddItemModal> {
             'Combo\'da paket fiyatı seçilen ürünlere bölünür. Şu an yaptığınız varyant '
             've malzeme seçimleri bu hesaba dahil edilemez — birlikte kullanılırsa tutar '
             'yanlış çıkar.\n\nComboya geçmek için mevcut seçimleri kaldırmanız gerekiyor.',
-            style: TextStyle(fontSize: 13.5, color: Colors.grey[800], height: 1.4),
+            style: TextStyle(fontSize: _St.yaziS, color: Colors.grey[800], height: 1.4),
           ),
           const SizedBox(height: 14),
           Row(children: [
@@ -1716,13 +1741,13 @@ class _AddItemModalState extends State<AddItemModal> {
           Icon(Icons.card_giftcard_rounded, size: 22, color: Colors.green[700]),
           const SizedBox(width: 8),
           Text(comboEtiket.isNotEmpty ? comboEtiket : 'Combo paketi',
-              style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold,
+              style: TextStyle(fontSize: _St.yaziM, fontWeight: FontWeight.bold,
                   color: Colors.green[800])),
         ]),
         const SizedBox(height: 8),
         Text('Paket içeriğini seçmek için devam edin. Paket fiyatı seçilen ürünlere '
             'otomatik bölünür.',
-            style: TextStyle(fontSize: 13.5, color: Colors.grey[800], height: 1.4)),
+            style: TextStyle(fontSize: _St.yaziS, color: Colors.grey[800], height: 1.4)),
         const SizedBox(height: 14),
         ElevatedButton.icon(
           onPressed: devam,
@@ -1749,16 +1774,16 @@ class _AddItemModalState extends State<AddItemModal> {
     // olmayan beyaz + ince cerceve (eski duz gri dolgudan daha net hiyerarsi).
     return Material(
       color: secili ? const Color(0xFF1F2937) : Colors.white,
-      borderRadius: BorderRadius.circular(10),
+      borderRadius: BorderRadius.circular(_St.yaricap),
       elevation: secili ? 2 : 0,
       shadowColor: Colors.black26,
       child: InkWell(
-        borderRadius: BorderRadius.circular(10),
+        borderRadius: BorderRadius.circular(_St.yaricap),
         onTap: onTap,
         child: Container(
           padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
           decoration: BoxDecoration(
-            borderRadius: BorderRadius.circular(10),
+            borderRadius: BorderRadius.circular(_St.yaricap),
             border: Border.all(
               color: secili ? Colors.transparent : const Color(0xFFE2E8F0),
             ),
@@ -1767,7 +1792,7 @@ class _AddItemModalState extends State<AddItemModal> {
             Icon(ikon, size: 16, color: secili ? Colors.white : Colors.grey[700]),
             const SizedBox(width: 6),
             Text(metin, style: TextStyle(
-                fontSize: 13.5,
+                fontSize: _St.yaziS,
                 fontWeight: FontWeight.w600,
                 color: secili ? Colors.white : Colors.grey[800])),
             if (rozet > 0) ...[
@@ -1776,10 +1801,10 @@ class _AddItemModalState extends State<AddItemModal> {
                 padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 1),
                 decoration: BoxDecoration(
                   color: secili ? Colors.white24 : Colors.blue[600],
-                  borderRadius: BorderRadius.circular(8),
+                  borderRadius: BorderRadius.circular(_St.yaricap),
                 ),
                 child: Text('$rozet', style: const TextStyle(
-                    fontSize: 11, fontWeight: FontWeight.bold, color: Colors.white)),
+                    fontSize: _St.yaziXs, fontWeight: FontWeight.bold, color: Colors.white)),
               ),
             ],
           ]),
@@ -1802,14 +1827,14 @@ class _AddItemModalState extends State<AddItemModal> {
         : '  ${fiyat > 0 ? '+' : '-'}${fiyat.abs().toStringAsFixed(0)}₺';
     return Material(
       color: secili ? renk.withOpacity(0.12) : Colors.grey[100],
-      borderRadius: BorderRadius.circular(10),
+      borderRadius: BorderRadius.circular(_St.yaricap),
       child: InkWell(
-        borderRadius: BorderRadius.circular(10),
+        borderRadius: BorderRadius.circular(_St.yaricap),
         onTap: onTap,
         child: Container(
           padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
           decoration: BoxDecoration(
-            borderRadius: BorderRadius.circular(10),
+            borderRadius: BorderRadius.circular(_St.yaricap),
             border: Border.all(
                 color: secili ? renk : Colors.grey[300]!, width: secili ? 1.6 : 1),
           ),
@@ -1818,12 +1843,12 @@ class _AddItemModalState extends State<AddItemModal> {
                 size: 16, color: secili ? renk : Colors.grey[400]),
             const SizedBox(width: 6),
             Text(ad, style: TextStyle(
-                fontSize: 13.5,
+                fontSize: _St.yaziS,
                 fontWeight: secili ? FontWeight.w600 : FontWeight.normal,
                 color: secili ? renk : const Color(0xFF374151))),
             if (fiyatMetni.isNotEmpty)
               Text(fiyatMetni, style: TextStyle(
-                  fontSize: 12, fontWeight: FontWeight.bold, color: Colors.grey[700])),
+                  fontSize: _St.yaziXs, fontWeight: FontWeight.bold, color: Colors.grey[700])),
           ]),
         ),
       ),
@@ -1902,7 +1927,7 @@ class _AddItemModalState extends State<AddItemModal> {
     }
     final basePrice = _restaurantBasePrice(product);
     final productName = product['name']?.toString() ?? '';
-    final result = await showDialog<Map<String, dynamic>?>(
+    final result = await _posDialog<Map<String, dynamic>?>(
       context: context,
       builder: (ctx) {
         final tiles = <Widget>[
@@ -1994,7 +2019,7 @@ class _AddItemModalState extends State<AddItemModal> {
     final notCtrl = TextEditingController();
     _notlariYukle(); // engellemez: pencere ANINDA acilir
 
-    final confirmed = await showDialog<bool>(
+    final confirmed = await _posDialog<bool>(
       context: context,
       builder: (ctx) {
         final screen = MediaQuery.of(ctx).size;
@@ -2010,7 +2035,7 @@ class _AddItemModalState extends State<AddItemModal> {
           // extra modda hediye vurgusu: secilen en ucuz (giftPerSet*setCount) tane bilgi amacli isaretlenir.
           final giftCount = giftMode == 'extra' ? giftPerSet * setCount : 0;
           return Dialog(
-            shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
+            shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(_St.yaricap)),
             child: Container(
               width: dialogWidth,
               constraints: BoxConstraints(maxHeight: screen.height * 0.88),
@@ -2021,7 +2046,7 @@ class _AddItemModalState extends State<AddItemModal> {
                 children: [
                   Row(children: [
                     Expanded(child: Text(productName,
-                        style: const TextStyle(fontSize: 18, fontWeight: FontWeight.bold))),
+                        style: const TextStyle(fontSize: _St.yaziL, fontWeight: FontWeight.bold))),
                     IconButton(icon: const Icon(Icons.close), onPressed: () => Navigator.pop(ctx, false)),
                   ]),
                   // Kural rozeti
@@ -2029,23 +2054,23 @@ class _AddItemModalState extends State<AddItemModal> {
                     padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
                     margin: const EdgeInsets.only(top: 2, bottom: 8),
                     decoration: BoxDecoration(
-                      color: Colors.orange[50], borderRadius: BorderRadius.circular(8),
+                      color: Colors.orange[50], borderRadius: BorderRadius.circular(_St.yaricap),
                       border: Border.all(color: Colors.orange[300]!),
                     ),
                     child: Row(mainAxisSize: MainAxisSize.min, children: [
                       Icon(Icons.local_offer, size: 15, color: Colors.orange[800]),
                       const SizedBox(width: 6),
                       Flexible(child: Text('COMBO: $label${repeat ? '  ·  Katlanabilir' : ''}',
-                          style: TextStyle(fontSize: 13, fontWeight: FontWeight.w600, color: Colors.orange[900]))),
+                          style: TextStyle(fontSize: _St.yaziS, fontWeight: FontWeight.w600, color: Colors.orange[900]))),
                     ]),
                   ),
                   // Ilerleme
                   Row(mainAxisAlignment: MainAxisAlignment.spaceBetween, children: [
                     Text('$selected / $target seçildi',
-                        style: TextStyle(fontSize: 14, fontWeight: FontWeight.bold,
+                        style: TextStyle(fontSize: _St.yaziS, fontWeight: FontWeight.bold,
                             color: canAdd ? Colors.green[700] : Colors.grey[700])),
                     if (giftCount > 0)
-                      Text('$giftCount hediye (en ucuz)', style: TextStyle(fontSize: 12, color: Colors.green[700])),
+                      Text('$giftCount hediye (en ucuz)', style: TextStyle(fontSize: _St.yaziXs, color: Colors.green[700])),
                   ]),
                   const SizedBox(height: 10),
                   // Varyant/opsiyon kartlari — tikla, secim listesine ekle (hedefe kadar)
@@ -2089,7 +2114,7 @@ class _AddItemModalState extends State<AddItemModal> {
                     Wrap(spacing: 6, runSpacing: 6, children: [
                       for (int i = 0; i < picks.length; i++)
                         InputChip(
-                          label: Text('${picks[i]['name']}', style: const TextStyle(fontSize: 12)),
+                          label: Text('${picks[i]['name']}', style: const TextStyle(fontSize: _St.yaziXs)),
                           onDeleted: () => setSt(() => picks.removeAt(i)),
                           deleteIcon: const Icon(Icons.close, size: 15),
                         ),
@@ -2310,7 +2335,7 @@ class _AddItemModalState extends State<AddItemModal> {
       }
     }
 
-    final result = await showDialog<Map<String, dynamic>?>(
+    final result = await _posDialog<Map<String, dynamic>?>(
       context: context,
       builder: (ctx) {
         final tiles = <Widget>[
@@ -2416,7 +2441,7 @@ class _AddItemModalState extends State<AddItemModal> {
     final cols = maxCols.clamp(1, tiles.isEmpty ? 1 : tiles.length);
     final dialogWidth = (cols * (_variantTileWidth + 10) + 40).clamp(360.0, screen.width * 0.92);
     return Dialog(
-      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
+      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(_St.yaricap)),
       child: Container(
         width: dialogWidth,
         constraints: BoxConstraints(maxHeight: screen.height * 0.85),
@@ -2426,10 +2451,10 @@ class _AddItemModalState extends State<AddItemModal> {
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
             Row(children: [
-              Expanded(child: Text(title, style: const TextStyle(fontSize: 18, fontWeight: FontWeight.bold))),
+              Expanded(child: Text(title, style: const TextStyle(fontSize: _St.yaziL, fontWeight: FontWeight.bold))),
               IconButton(icon: const Icon(Icons.close), onPressed: () => Navigator.pop(ctx, null)),
             ]),
-            Text(subtitle, style: TextStyle(fontSize: 13, color: Colors.grey[600])),
+            Text(subtitle, style: TextStyle(fontSize: _St.yaziS, color: Colors.grey[600])),
             const SizedBox(height: 14),
             Flexible(
               child: SingleChildScrollView(
@@ -2476,7 +2501,7 @@ class _AddItemModalState extends State<AddItemModal> {
           foregroundColor: selected ? Colors.white : color,
           side: BorderSide(color: color, width: 2),
           shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
-          textStyle: const TextStyle(fontSize: 15, fontWeight: FontWeight.w600),
+          textStyle: const TextStyle(fontSize: _St.yaziM, fontWeight: FontWeight.w600),
           padding: const EdgeInsets.symmetric(horizontal: 14),
         ),
         child: Row(
@@ -2484,7 +2509,7 @@ class _AddItemModalState extends State<AddItemModal> {
           children: [
             Expanded(child: Text('$label$modText', overflow: TextOverflow.ellipsis)),
             Text(priceLabel ?? '₺${price.toStringAsFixed(0)}',
-                style: const TextStyle(fontSize: 16, fontWeight: FontWeight.bold)),
+                style: const TextStyle(fontSize: _St.yaziM, fontWeight: FontWeight.bold)),
           ],
         ),
       ),
@@ -2568,6 +2593,12 @@ class _AddItemModalState extends State<AddItemModal> {
       ).then((response) {
         widget.onItemAdded();
         if (!mounted) return;
+        // 13 Ara 2026 denetim (K2): adisyon baska kasada kapanmissa urun eklenmez; iyimser satir geri alinir.
+        if (response['success'] == false && response['code'] == 'adisyon_kapali') {
+          _showError(response['error']?.toString() ?? 'Ürün eklenemedi');
+          _loadTicketItems();
+          return;
+        }
         int? realId = _safeInt(response['item_id'])
             ?? _safeInt(response['new_item_id'])
             ?? _safeInt(response['id']);
@@ -2675,7 +2706,7 @@ class _AddItemModalState extends State<AddItemModal> {
 
     if (!mounted) return;
 
-    final result = await showDialog<Map<String, dynamic>>(
+    final result = await _posDialog<Map<String, dynamic>>(
       context: context,
       builder: (ctx) {
         final theme = Provider.of<ThemeProvider>(ctx, listen: false);
@@ -2795,7 +2826,7 @@ class _AddItemModalState extends State<AddItemModal> {
               // 22 May 2026: Dokunmatik POS — InkWell + min 52
               return Material(
                 color: isSelected ? theme.primaryColor : Colors.grey[100],
-                borderRadius: BorderRadius.circular(10),
+                borderRadius: BorderRadius.circular(_St.yaricap),
                 child: InkWell(
                   onTap: () {
                     setState(() {
@@ -2803,18 +2834,18 @@ class _AddItemModalState extends State<AddItemModal> {
                       rebuildNote(setState);
                     });
                   },
-                  borderRadius: BorderRadius.circular(10),
+                  borderRadius: BorderRadius.circular(_St.yaricap),
                   splashColor: theme.primaryColor.withOpacity(0.3),
                   child: Container(
                     constraints: const BoxConstraints(minHeight: 52),
                     padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 14),
                     decoration: BoxDecoration(
-                      borderRadius: BorderRadius.circular(10),
+                      borderRadius: BorderRadius.circular(_St.yaricap),
                       border: Border.all(color: isSelected ? theme.primaryColor : Colors.grey[300]!, width: isSelected ? 2 : 1),
                     ),
                     child: Text(
                       price > 0 ? '$name +${price.toStringAsFixed(0)}₺' : name,
-                      style: TextStyle(color: isSelected ? Colors.white : Colors.grey[800], fontSize: 15, fontWeight: isSelected ? FontWeight.bold : FontWeight.normal),
+                      style: TextStyle(color: isSelected ? Colors.white : Colors.grey[800], fontSize: _St.yaziM, fontWeight: isSelected ? FontWeight.bold : FontWeight.normal),
                     ),
                   ),
                 ),
@@ -2834,7 +2865,7 @@ class _AddItemModalState extends State<AddItemModal> {
                   padding: const EdgeInsets.all(24),
                   decoration: BoxDecoration(
                     color: Colors.white,
-                    borderRadius: BorderRadius.circular(16),
+                    borderRadius: BorderRadius.circular(_St.yaricap),
                     boxShadow: [BoxShadow(color: Colors.black.withOpacity(0.3), blurRadius: 20)],
                   ),
                   child: Column(
@@ -2843,11 +2874,11 @@ class _AddItemModalState extends State<AddItemModal> {
                     children: [
                       Row(
                         children: [
-                          Expanded(child: Text('${secili['product_name']}', style: const TextStyle(fontSize: 16, fontWeight: FontWeight.bold))),
+                          Expanded(child: Text('${secili['product_name']}', style: const TextStyle(fontSize: _St.yaziM, fontWeight: FontWeight.bold))),
                           if (extraPrice > 0) Container(
                             padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
-                            decoration: BoxDecoration(color: Colors.green[50], borderRadius: BorderRadius.circular(8)),
-                            child: Text('+${extraPrice.toStringAsFixed(0)} TL', style: TextStyle(color: Colors.green[700], fontWeight: FontWeight.bold, fontSize: 14)),
+                            decoration: BoxDecoration(color: Colors.green[50], borderRadius: BorderRadius.circular(_St.yaricap)),
+                            child: Text('+${extraPrice.toStringAsFixed(0)} TL', style: TextStyle(color: Colors.green[700], fontWeight: FontWeight.bold, fontSize: _St.yaziS)),
                           ),
                         ],
                       ),
@@ -2857,8 +2888,8 @@ class _AddItemModalState extends State<AddItemModal> {
                         maxLines: 2,
                         decoration: InputDecoration(
                           hintText: 'Serbest not girin...',
-                          border: OutlineInputBorder(borderRadius: BorderRadius.circular(8)),
-                          focusedBorder: OutlineInputBorder(borderRadius: BorderRadius.circular(8), borderSide: BorderSide(color: theme.primaryColor, width: 2)),
+                          border: OutlineInputBorder(borderRadius: BorderRadius.circular(_St.yaricap)),
+                          focusedBorder: OutlineInputBorder(borderRadius: BorderRadius.circular(_St.yaricap), borderSide: BorderSide(color: theme.primaryColor, width: 2)),
                           contentPadding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
                         ),
                       ),
@@ -2886,7 +2917,7 @@ class _AddItemModalState extends State<AddItemModal> {
                                   // 22 May 2026: Dokunmatik POS — InkWell + min 52
                                   return Material(
                                     color: isSelected ? theme.primaryColor : Colors.grey[100],
-                                    borderRadius: BorderRadius.circular(10),
+                                    borderRadius: BorderRadius.circular(_St.yaricap),
                                     child: InkWell(
                                       onTap: () {
                                         setDialogState(() {
@@ -2894,16 +2925,16 @@ class _AddItemModalState extends State<AddItemModal> {
                                           rebuildNote(setDialogState);
                                         });
                                       },
-                                      borderRadius: BorderRadius.circular(10),
+                                      borderRadius: BorderRadius.circular(_St.yaricap),
                                       splashColor: theme.primaryColor.withOpacity(0.3),
                                       child: Container(
                                         constraints: const BoxConstraints(minHeight: 52),
                                         padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 14),
                                         decoration: BoxDecoration(
-                                          borderRadius: BorderRadius.circular(10),
+                                          borderRadius: BorderRadius.circular(_St.yaricap),
                                           border: Border.all(color: isSelected ? theme.primaryColor : Colors.grey[300]!, width: isSelected ? 2 : 1),
                                         ),
-                                        child: Text(noteText, style: TextStyle(color: isSelected ? Colors.white : Colors.grey[800], fontSize: 15, fontWeight: isSelected ? FontWeight.bold : FontWeight.normal)),
+                                        child: Text(noteText, style: TextStyle(color: isSelected ? Colors.white : Colors.grey[800], fontSize: _St.yaziM, fontWeight: isSelected ? FontWeight.bold : FontWeight.normal)),
                                       ),
                                     ),
                                   );
@@ -2920,8 +2951,8 @@ class _AddItemModalState extends State<AddItemModal> {
                         children: [
                           SizedBox(width: 120, height: 48, child: ElevatedButton(
                             onPressed: () => Navigator.pop(ctx),
-                            style: ElevatedButton.styleFrom(backgroundColor: Colors.grey[300], foregroundColor: Colors.black87),
-                            child: const Text('İptal', style: TextStyle(fontSize: 16)),
+                            style: ElevatedButton.styleFrom(backgroundColor: Colors.white, foregroundColor: _St.notr, side: const BorderSide(color: Color(0xFFCBD5E1))),
+                            child: const Text('İptal', style: TextStyle(fontSize: _St.yaziM)),
                           )),
                           const SizedBox(width: 8),
                           SizedBox(width: 150, height: 48, child: ElevatedButton(
@@ -2945,7 +2976,7 @@ class _AddItemModalState extends State<AddItemModal> {
                               });
                             },
                             style: ElevatedButton.styleFrom(backgroundColor: theme.primaryColor, foregroundColor: Colors.white),
-                            child: Text(extraPrice > 0 ? 'Kaydet (+${extraPrice.toStringAsFixed(0)}₺)' : 'Kaydet', style: const TextStyle(fontSize: 16)),
+                            child: Text(extraPrice > 0 ? 'Kaydet (+${extraPrice.toStringAsFixed(0)}₺)' : 'Kaydet', style: const TextStyle(fontSize: _St.yaziM)),
                           )),
                         ],
                       ),
@@ -3114,19 +3145,19 @@ class _AddItemModalState extends State<AddItemModal> {
     return Expanded(
       child: Material(
         color: isActive ? theme.primaryColor : Colors.grey[100],
-        borderRadius: BorderRadius.circular(10),
+        borderRadius: BorderRadius.circular(_St.yaricap),
         child: InkWell(
           onTap: () => onTap(index),
-          borderRadius: BorderRadius.circular(10),
+          borderRadius: BorderRadius.circular(_St.yaricap),
           splashColor: theme.primaryColor.withOpacity(0.25),
           child: Container(
             constraints: const BoxConstraints(minHeight: 52),
             padding: const EdgeInsets.symmetric(vertical: 14),
             decoration: BoxDecoration(
-              borderRadius: BorderRadius.circular(10),
+              borderRadius: BorderRadius.circular(_St.yaricap),
               border: isActive ? null : Border.all(color: Colors.grey[300]!),
             ),
-            child: Center(child: Text(label, style: TextStyle(color: isActive ? Colors.white : Colors.grey[700], fontSize: 14, fontWeight: FontWeight.w600))),
+            child: Center(child: Text(label, style: TextStyle(color: isActive ? Colors.white : Colors.grey[700], fontSize: _St.yaziS, fontWeight: FontWeight.w600))),
           ),
         ),
       ),
@@ -3182,35 +3213,35 @@ class _AddItemModalState extends State<AddItemModal> {
       if (iptalKalemleri.length > 1) {
         final paketAdi = (item['combo_group_name'] ?? item['product_name'] ?? 'Combo')
             .toString();
-        final onay = await showDialog<bool>(
+        final onay = await _posDialog<bool>(
           context: context,
           builder: (ctx) => AlertDialog(
-            shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
+            shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(_St.yaricap)),
             title: Row(children: [
               Icon(Icons.card_giftcard_rounded, color: Colors.orange[800]),
               const SizedBox(width: 8),
-              const Expanded(child: Text('Combo Paketi', style: TextStyle(fontSize: 17))),
+              const Expanded(child: Text('Combo Paketi', style: TextStyle(fontSize: _St.yaziM))),
             ]),
             content: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.start, children: [
               Text('"$paketAdi" combo paketinin parçası (${iptalKalemleri.length} ürün).',
-                  style: const TextStyle(fontSize: 14, fontWeight: FontWeight.w600)),
+                  style: const TextStyle(fontSize: _St.yaziS, fontWeight: FontWeight.w600)),
               const SizedBox(height: 8),
               const Text(
                 'Paketin fiyatı ürünlere bölünerek yazıldığı için tek ürün iptal edilemez — '
                 'kalan ürünler eksik fiyatta kalır. Devam ederseniz PAKETİN TAMAMI iptal edilir.',
-                style: TextStyle(fontSize: 13, height: 1.35),
+                style: TextStyle(fontSize: _St.yaziS, height: 1.35),
               ),
               const SizedBox(height: 10),
               Container(
                 padding: const EdgeInsets.all(9),
                 decoration: BoxDecoration(
-                    color: Colors.orange[50], borderRadius: BorderRadius.circular(8)),
+                    color: Colors.orange[50], borderRadius: BorderRadius.circular(_St.yaricap)),
                 child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
                   for (final k in iptalKalemleri)
                     Padding(
                       padding: const EdgeInsets.symmetric(vertical: 1),
                       child: Text('• ${(k['product_name'] ?? '').toString()}',
-                          style: const TextStyle(fontSize: 12.5)),
+                          style: const TextStyle(fontSize: _St.yaziXs)),
                     ),
                 ]),
               ),
@@ -3218,7 +3249,7 @@ class _AddItemModalState extends State<AddItemModal> {
             actions: [
               TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('Vazgeç')),
               ElevatedButton(
-                style: ElevatedButton.styleFrom(backgroundColor: Colors.red[700]),
+                style: ElevatedButton.styleFrom(backgroundColor: Colors.red[700], foregroundColor: Colors.white),
                 onPressed: () => Navigator.pop(ctx, true),
                 child: const Text('Paketin tamamını iptal et',
                     style: TextStyle(color: Colors.white)),
@@ -3243,19 +3274,19 @@ class _AddItemModalState extends State<AddItemModal> {
       }
       final parcaSayisi = KalemBolme.grupKalemleri(item, _ticketItems).length;
       if (!mounted) return;
-      final onay = await showDialog<bool>(
+      final onay = await _posDialog<bool>(
         context: context,
         builder: (ctx) => AlertDialog(
-          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
+          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(_St.yaricap)),
           title: const Row(children: [
             Icon(Icons.call_split_rounded, color: Color(0xFF7C3AED)),
             SizedBox(width: 8),
-            Expanded(child: Text('Bölünmüş Kalem', style: TextStyle(fontSize: 17))),
+            Expanded(child: Text('Bölünmüş Kalem', style: TextStyle(fontSize: _St.yaziM))),
           ]),
           content: Text(
             'Bölünmüş kalemin tüm parçaları iptal edilecek '
             '(${item['product_name'] ?? ''} · $parcaSayisi parça).',
-            style: const TextStyle(fontSize: 15),
+            style: const TextStyle(fontSize: _St.yaziM),
           ),
           actionsAlignment: MainAxisAlignment.spaceEvenly,
           actionsPadding: const EdgeInsets.fromLTRB(16, 0, 16, 16),
@@ -3264,8 +3295,8 @@ class _AddItemModalState extends State<AddItemModal> {
               width: 140, height: 52,
               child: ElevatedButton(
                 onPressed: () => Navigator.pop(ctx, false),
-                style: ElevatedButton.styleFrom(backgroundColor: Colors.grey[300], foregroundColor: Colors.black87),
-                child: const Text('Vazgeç', style: TextStyle(fontSize: 16)),
+                style: ElevatedButton.styleFrom(backgroundColor: Colors.white, foregroundColor: _St.notr, side: const BorderSide(color: Color(0xFFCBD5E1))),
+                child: const Text('Vazgeç', style: TextStyle(fontSize: _St.yaziM)),
               ),
             ),
             SizedBox(
@@ -3273,7 +3304,7 @@ class _AddItemModalState extends State<AddItemModal> {
               child: ElevatedButton(
                 onPressed: () => Navigator.pop(ctx, true),
                 style: ElevatedButton.styleFrom(backgroundColor: Colors.red, foregroundColor: Colors.white),
-                child: const Text('Tümünü İptal Et', style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold)),
+                child: const Text('Tümünü İptal Et', style: TextStyle(fontSize: _St.yaziM, fontWeight: FontWeight.bold)),
               ),
             ),
           ],
@@ -3294,7 +3325,7 @@ class _AddItemModalState extends State<AddItemModal> {
 
       if (!mounted) return;
 
-      selectedReason = await showDialog<String>(
+      selectedReason = await _posDialog<String>(
       context: context,
       barrierDismissible: false,
       builder: (ctx) {
@@ -3311,7 +3342,7 @@ class _AddItemModalState extends State<AddItemModal> {
                   padding: const EdgeInsets.all(24),
                   decoration: BoxDecoration(
                     color: Colors.white,
-                    borderRadius: BorderRadius.circular(16),
+                    borderRadius: BorderRadius.circular(_St.yaricap),
                     boxShadow: [BoxShadow(color: Colors.black.withOpacity(0.3), blurRadius: 20)],
                   ),
                   child: Column(
@@ -3322,11 +3353,11 @@ class _AddItemModalState extends State<AddItemModal> {
                         children: [
                           const Icon(Icons.cancel, color: Colors.red, size: 24),
                           const SizedBox(width: 8),
-                          Expanded(child: Text('${item['product_name']} - İptal Sebebi', style: const TextStyle(fontSize: 16, fontWeight: FontWeight.bold))),
+                          Expanded(child: Text('${item['product_name']} - İptal Sebebi', style: const TextStyle(fontSize: _St.yaziM, fontWeight: FontWeight.bold))),
                         ],
                       ),
                       const SizedBox(height: 4),
-                      Text('Lütfen iptal sebebini seçin', style: TextStyle(color: Colors.grey[600], fontSize: 13)),
+                      Text('Lütfen iptal sebebini seçin', style: TextStyle(color: Colors.grey[600], fontSize: _St.yaziS)),
                       const SizedBox(height: 16),
                       Flexible(
                         child: SingleChildScrollView(
@@ -3339,19 +3370,19 @@ class _AddItemModalState extends State<AddItemModal> {
                               // 22 May 2026: Dokunmatik POS — InkWell + min 48
                               return Material(
                                 color: isSelected ? Colors.red : Colors.grey[100],
-                                borderRadius: BorderRadius.circular(8),
+                                borderRadius: BorderRadius.circular(_St.yaricap),
                                 child: InkWell(
                                   onTap: () => setDialogState(() => picked = reason),
-                                  borderRadius: BorderRadius.circular(8),
+                                  borderRadius: BorderRadius.circular(_St.yaricap),
                                   splashColor: Colors.red.withOpacity(0.3),
                                   child: Container(
                                     constraints: const BoxConstraints(minHeight: 48),
                                     padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
                                     decoration: BoxDecoration(
-                                      borderRadius: BorderRadius.circular(8),
+                                      borderRadius: BorderRadius.circular(_St.yaricap),
                                       border: Border.all(color: isSelected ? Colors.red : Colors.grey[300]!, width: isSelected ? 2 : 1),
                                     ),
-                                    child: Text(reason, style: TextStyle(color: isSelected ? Colors.white : Colors.grey[800], fontWeight: isSelected ? FontWeight.bold : FontWeight.normal, fontSize: 13)),
+                                    child: Text(reason, style: TextStyle(color: isSelected ? Colors.white : Colors.grey[800], fontWeight: isSelected ? FontWeight.bold : FontWeight.normal, fontSize: _St.yaziS)),
                                   ),
                                 ),
                               );
@@ -3527,13 +3558,8 @@ class _AddItemModalState extends State<AddItemModal> {
         // ile "Null check operator used on a null value" fırlatabilir → try/catch + overlay fallback
         // (_showError/_showSuccess ile aynı desen). context.mounted guard + izolasyon.
         try {
-          ScaffoldMessenger.of(context).showSnackBar(
-            SnackBar(
-              content: Text('⚠ ${unassigned.length} ürün yazıcısız basılmadı: $names'),
-              backgroundColor: Colors.orange.shade700,
-              duration: const Duration(seconds: 4),
-            ),
-          );
+          _posBildirimGoster(context, '⚠ ${unassigned.length} ürün yazıcısız basılmadı: $names',
+              Colors.orange.shade700, sure: const Duration(seconds: 4));
         } catch (_) {
           _showOverlayMessage('⚠ ${unassigned.length} ürün yazıcısız basılmadı: $names', Colors.orange.shade700);
         }
@@ -3695,7 +3721,7 @@ class _AddItemModalState extends State<AddItemModal> {
       // aninda context erisimi atlanir (o modal zaten gorunemezdi). onClose da mounted-guard'landi.
       if (failedGroupsForRetry.isNotEmpty && mounted) {
         if (context.mounted) {
-          await showDialog<bool>(
+          await _posDialog<bool>(
             context: context,
             barrierDismissible: false,
             builder: (_) => KitchenPrintRetryModal(
@@ -3793,7 +3819,7 @@ class _AddItemModalState extends State<AddItemModal> {
   /// Iptal -> null (hicbir sey basilmaz).
   Future<Map<String, dynamic>?> _yaziciSecPopup(List<Map<String, dynamic>> yazicilar) async {
     if (!mounted) return null;
-    return showDialog<Map<String, dynamic>>(
+    return _posDialog<Map<String, dynamic>>(
       context: context,
       builder: (ctx) => AlertDialog(
         title: const Text('Hangi yazıcıdan bassın?'),
@@ -3863,13 +3889,13 @@ class _AddItemModalState extends State<AddItemModal> {
       unpaidTotal += _safeDouble(item['unit_price']) * _safeDouble(item['quantity'], 1);
     }
 
-    final confirmed = await showDialog<bool>(
+    final confirmed = await _posDialog<bool>(
       context: context,
       barrierDismissible: false,
       builder: (ctx) => AlertDialog(
-        title: const Text('Hesap Kapat', style: TextStyle(fontSize: 22)),
+        title: const Text('Hesap Kapat', style: TextStyle(fontSize: _St.yaziL)),
         // 1 Ara 2026: indirim SON odemede duser -> onay metni tahsil edilecek tutari gosterir (yalniz gosterim)
-        content: Text('${unpaidIds.length} ürün ${() { final k = unpaidTotal - (_ticketDiscount + _comboDiscount); return k < 0.005 ? 0.0 : k; }().toStringAsFixed(2)} TL $label ile ödenecek ve hesap kapatılacak.${(_ticketDiscount + _comboDiscount) > 0 ? '\n(Ürünler ${unpaidTotal.toStringAsFixed(2)} TL, indirim -${(_ticketDiscount + _comboDiscount).toStringAsFixed(2)} TL)' : ''}\n\nDevam edilsin mi?', style: const TextStyle(fontSize: 16)),
+        content: Text('${unpaidIds.length} ürün ${() { final k = unpaidTotal - (_ticketDiscount + _comboDiscount); return k < 0.005 ? 0.0 : k; }().toStringAsFixed(2)} TL $label ile ödenecek ve hesap kapatılacak.${(_ticketDiscount + _comboDiscount) > 0 ? '\n(Ürünler ${unpaidTotal.toStringAsFixed(2)} TL, indirim -${(_ticketDiscount + _comboDiscount).toStringAsFixed(2)} TL)' : ''}\n\nDevam edilsin mi?', style: const TextStyle(fontSize: _St.yaziM)),
         actionsAlignment: MainAxisAlignment.spaceEvenly,
         actionsPadding: const EdgeInsets.fromLTRB(16, 0, 16, 16),
         actions: [
@@ -3877,16 +3903,16 @@ class _AddItemModalState extends State<AddItemModal> {
             width: 150, height: 56,
             child: ElevatedButton(
               onPressed: () => Navigator.pop(ctx, false),
-              style: ElevatedButton.styleFrom(backgroundColor: Colors.grey[300], foregroundColor: Colors.black87),
-              child: const Text('İptal', style: TextStyle(fontSize: 18)),
+              style: ElevatedButton.styleFrom(backgroundColor: Colors.white, foregroundColor: _St.notr, side: const BorderSide(color: Color(0xFFCBD5E1))),
+              child: const Text('İptal', style: TextStyle(fontSize: _St.yaziL)),
             ),
           ),
           SizedBox(
             width: 200, height: 56,
             child: ElevatedButton(
               onPressed: () => Navigator.pop(ctx, true),
-              style: ElevatedButton.styleFrom(backgroundColor: paymentMethod == 'cash' ? Colors.green : Colors.blue, foregroundColor: Colors.white),
-              child: const Text('Öde ve Kapat', style: TextStyle(fontSize: 18, fontWeight: FontWeight.bold)),
+              style: ElevatedButton.styleFrom(backgroundColor: paymentMethod == 'cash' ? _St.nakit : _St.kart, foregroundColor: Colors.white),
+              child: const Text('Öde ve Kapat', style: TextStyle(fontSize: _St.yaziL, fontWeight: FontWeight.bold)),
             ),
           ),
         ],
@@ -3956,12 +3982,12 @@ class _AddItemModalState extends State<AddItemModal> {
       if (!mounted || _sahiplikKapaniyor) return;
     }
     final label = paymentMethod == 'cash' ? 'Nakit' : 'Kredi Karti';
-    final confirmed = await showDialog<bool>(
+    final confirmed = await _posDialog<bool>(
       context: context,
       barrierDismissible: false,
       builder: (ctx) => AlertDialog(
-        title: const Text('Yazdır ve Kapat', style: TextStyle(fontSize: 22)),
-        content: Text('$label ile hesap kapatılacak ve fiş yazdırılacak. Devam edilsin mi?', style: const TextStyle(fontSize: 16)),
+        title: const Text('Yazdır ve Kapat', style: TextStyle(fontSize: _St.yaziL)),
+        content: Text('$label ile hesap kapatılacak ve fiş yazdırılacak. Devam edilsin mi?', style: const TextStyle(fontSize: _St.yaziM)),
         actionsAlignment: MainAxisAlignment.spaceEvenly,
         actionsPadding: const EdgeInsets.fromLTRB(16, 0, 16, 16),
         actions: [
@@ -3969,16 +3995,16 @@ class _AddItemModalState extends State<AddItemModal> {
             width: 150, height: 56,
             child: ElevatedButton(
               onPressed: () => Navigator.pop(ctx, false),
-              style: ElevatedButton.styleFrom(backgroundColor: Colors.grey[300], foregroundColor: Colors.black87),
-              child: const Text('İptal', style: TextStyle(fontSize: 18)),
+              style: ElevatedButton.styleFrom(backgroundColor: Colors.white, foregroundColor: _St.notr, side: const BorderSide(color: Color(0xFFCBD5E1))),
+              child: const Text('İptal', style: TextStyle(fontSize: _St.yaziL)),
             ),
           ),
           SizedBox(
             width: 200, height: 56,
             child: ElevatedButton(
               onPressed: () => Navigator.pop(ctx, true),
-              style: ElevatedButton.styleFrom(backgroundColor: paymentMethod == 'cash' ? Colors.green : Colors.blue, foregroundColor: Colors.white),
-              child: const Text('Yazdır ve Kapat', style: TextStyle(fontSize: 18, fontWeight: FontWeight.bold)),
+              style: ElevatedButton.styleFrom(backgroundColor: paymentMethod == 'cash' ? _St.nakit : _St.kart, foregroundColor: Colors.white),
+              child: const Text('Yazdır ve Kapat', style: TextStyle(fontSize: _St.yaziL, fontWeight: FontWeight.bold)),
             ),
           ),
         ],
@@ -4177,7 +4203,7 @@ class _AddItemModalState extends State<AddItemModal> {
 
       // 18 May 2026: Silent path da fail varsa pop-up (operator hemen tekrar yazdirabilsin)
       if (failedGroupsForRetry.isNotEmpty && mounted) {
-        await showDialog<bool>(
+        await _posDialog<bool>(
           context: context,
           barrierDismissible: false,
           builder: (_) => KitchenPrintRetryModal(
@@ -4205,6 +4231,7 @@ class _AddItemModalState extends State<AddItemModal> {
   /// Otomatik mutfağa gönderme kaldırıldı — kullanıcı isteği üzerine.
   /// Yazdırma için garson açıkça "Mutfağa Gönder" butonuna basmalı.
   Future<void> _handleClose() async {
+    if (_duzenlemedenCik()) return; // 13 Ara 2026: duzenleme modunda X/ESC ekrani kapatmaz, yalniz duzenlemeden cikar
     await _okutmaKuyrugunuBekle(); // 1.7.13: okutulan urunler eklenmeden ekran kapanmasin (bossa aninda gecer)
     if (mounted) widget.onClose();
   }
@@ -4310,7 +4337,7 @@ class _AddItemModalState extends State<AddItemModal> {
     // tazeleniyor, buradaki _ticketItems bayat kaliyordu (parca satirlari / odeme rozetleri
     // gorunmuyordu). Adisyon kapandiysa (allPaid) ekran zaten kapaniyor -> tazeleme YOK.
     var adisyonBitti = false;
-    await showDialog(
+    await _posDialog(
       context: context,
       barrierDismissible: false,
       builder: (ctx) => _PartialPaymentDialog(
@@ -4405,7 +4432,7 @@ class _AddItemModalState extends State<AddItemModal> {
     }
 
     if (!mounted) return;
-    final degisti = await showDialog<bool>(
+    final degisti = await _posDialog<bool>(
       context: context,
       barrierDismissible: false,
       builder: (ctx) => _IkramDialog(
@@ -4442,7 +4469,7 @@ class _AddItemModalState extends State<AddItemModal> {
     final reasons = await widget.apiService.getCancelReasons();
     if (!mounted) return;
 
-    final selectedReason = await showDialog<String>(
+    final selectedReason = await _posDialog<String>(
       context: context,
       barrierDismissible: false,
       builder: (ctx) {
@@ -4458,7 +4485,7 @@ class _AddItemModalState extends State<AddItemModal> {
                   padding: const EdgeInsets.all(24),
                   decoration: BoxDecoration(
                     color: Colors.white,
-                    borderRadius: BorderRadius.circular(16),
+                    borderRadius: BorderRadius.circular(_St.yaricap),
                     boxShadow: [BoxShadow(color: Colors.black.withOpacity(0.3), blurRadius: 20)],
                   ),
                   child: Column(
@@ -4469,20 +4496,20 @@ class _AddItemModalState extends State<AddItemModal> {
                         children: const [
                           Icon(Icons.delete_forever, color: Colors.red, size: 26),
                           SizedBox(width: 8),
-                          Expanded(child: Text('Adisyon İptal Sebebi', style: TextStyle(fontSize: 18, fontWeight: FontWeight.bold))),
+                          Expanded(child: Text('Adisyon İptal Sebebi', style: TextStyle(fontSize: _St.yaziL, fontWeight: FontWeight.bold))),
                         ],
                       ),
                       const SizedBox(height: 4),
                       Text('Adisyonun tamamı iptal edilecek. Lütfen sebep seçin.',
-                          style: TextStyle(color: Colors.grey[600], fontSize: 13)),
+                          style: TextStyle(color: Colors.grey[600], fontSize: _St.yaziS)),
                       const SizedBox(height: 16),
                       if (reasons.isEmpty)
                         Container(
                           padding: const EdgeInsets.all(12),
-                          decoration: BoxDecoration(color: Colors.amber[50], borderRadius: BorderRadius.circular(8)),
+                          decoration: BoxDecoration(color: Colors.amber[50], borderRadius: BorderRadius.circular(_St.yaricap)),
                           child: Text(
                             'Tanımlı iptal sebebi yok. Panel > POS > İptal Sebepleri\'nden ekleyin.',
-                            style: TextStyle(color: Colors.amber[900], fontSize: 13),
+                            style: TextStyle(color: Colors.amber[900], fontSize: _St.yaziS),
                           ),
                         )
                       else
@@ -4497,19 +4524,19 @@ class _AddItemModalState extends State<AddItemModal> {
                                 // 22 May 2026: Dokunmatik POS — InkWell + min 48
                                 return Material(
                                   color: isSelected ? Colors.red : Colors.grey[100],
-                                  borderRadius: BorderRadius.circular(8),
+                                  borderRadius: BorderRadius.circular(_St.yaricap),
                                   child: InkWell(
                                     onTap: () => setDialogState(() => picked = reason),
-                                    borderRadius: BorderRadius.circular(8),
+                                    borderRadius: BorderRadius.circular(_St.yaricap),
                                     splashColor: Colors.red.withOpacity(0.3),
                                     child: Container(
                                       constraints: const BoxConstraints(minHeight: 48),
                                       padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
                                       decoration: BoxDecoration(
-                                        borderRadius: BorderRadius.circular(8),
+                                        borderRadius: BorderRadius.circular(_St.yaricap),
                                         border: Border.all(color: isSelected ? Colors.red : Colors.grey[300]!, width: isSelected ? 2 : 1),
                                       ),
-                                      child: Text(reason, style: TextStyle(color: isSelected ? Colors.white : Colors.grey[800], fontWeight: isSelected ? FontWeight.bold : FontWeight.normal, fontSize: 13)),
+                                      child: Text(reason, style: TextStyle(color: isSelected ? Colors.white : Colors.grey[800], fontWeight: isSelected ? FontWeight.bold : FontWeight.normal, fontSize: _St.yaziS)),
                                     ),
                                   ),
                                 );
@@ -4524,7 +4551,7 @@ class _AddItemModalState extends State<AddItemModal> {
                           TextButton(
                             onPressed: () => Navigator.pop(ctx),
                             style: TextButton.styleFrom(padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12)),
-                            child: const Text('Vazgeç', style: TextStyle(fontSize: 15)),
+                            child: const Text('Vazgeç', style: TextStyle(fontSize: _St.yaziM)),
                           ),
                           const SizedBox(width: 8),
                           ElevatedButton(
@@ -4534,7 +4561,7 @@ class _AddItemModalState extends State<AddItemModal> {
                               foregroundColor: Colors.white,
                               padding: const EdgeInsets.symmetric(horizontal: 24, vertical: 14),
                             ),
-                            child: const Text('Adisyonu İptal Et', style: TextStyle(fontSize: 15, fontWeight: FontWeight.bold)),
+                            child: const Text('Adisyonu İptal Et', style: TextStyle(fontSize: _St.yaziM, fontWeight: FontWeight.bold)),
                           ),
                         ],
                       ),
@@ -4551,11 +4578,17 @@ class _AddItemModalState extends State<AddItemModal> {
     if (selectedReason == null) return; // Kullanıcı vazgeçti
 
     try {
-      await widget.apiService.voidTicket(
+      final iptalSonuc = await widget.apiService.voidTicket(
         ticketId: widget.ticketId,
         waiterId: widget.waiterId,
         reason: selectedReason,
       );
+      // 1.7.15: sunucu reddi (or. adisyon baska kasada kapanmis) "iptal edildi" diye gosterilmesin.
+      if (iptalSonuc['success'] != true) {
+        _showError('Adisyon iptal edilemedi: ${iptalSonuc['error'] ?? 'bilinmeyen hata'}');
+        await _loadTicketItems();
+        return;
+      }
       _showSuccess('Adisyon iptal edildi: $selectedReason');
       widget.onItemAdded();
       _finish('void');
@@ -4582,19 +4615,19 @@ class _AddItemModalState extends State<AddItemModal> {
     // görsün. Grup değilse akış BİREBİR eskisi gibi.
     if (KalemBolme.grupUyesiMi(selectedItem)) {
       final parcaSayisi = KalemBolme.grupKalemleri(selectedItem, _ticketItems).length;
-      final onay = await showDialog<bool>(
+      final onay = await _posDialog<bool>(
         context: context,
         builder: (ctx) => AlertDialog(
-          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
+          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(_St.yaricap)),
           title: const Row(children: [
             Icon(Icons.call_split_rounded, color: Color(0xFF7C3AED)),
             SizedBox(width: 8),
-            Expanded(child: Text('Bölünmüş Kalem', style: TextStyle(fontSize: 17))),
+            Expanded(child: Text('Bölünmüş Kalem', style: TextStyle(fontSize: _St.yaziM))),
           ]),
           content: Text(
             'Bölünmüş kalemin tüm parçaları birlikte taşınacak '
             '(${selectedItem['product_name'] ?? ''} · $parcaSayisi parça). Devam edilsin mi?',
-            style: const TextStyle(fontSize: 15),
+            style: const TextStyle(fontSize: _St.yaziM),
           ),
           actionsAlignment: MainAxisAlignment.spaceEvenly,
           actionsPadding: const EdgeInsets.fromLTRB(16, 0, 16, 16),
@@ -4603,8 +4636,8 @@ class _AddItemModalState extends State<AddItemModal> {
               width: 140, height: 52,
               child: ElevatedButton(
                 onPressed: () => Navigator.pop(ctx, false),
-                style: ElevatedButton.styleFrom(backgroundColor: Colors.grey[300], foregroundColor: Colors.black87),
-                child: const Text('Vazgeç', style: TextStyle(fontSize: 16)),
+                style: ElevatedButton.styleFrom(backgroundColor: Colors.white, foregroundColor: _St.notr, side: const BorderSide(color: Color(0xFFCBD5E1))),
+                child: const Text('Vazgeç', style: TextStyle(fontSize: _St.yaziM)),
               ),
             ),
             SizedBox(
@@ -4612,7 +4645,7 @@ class _AddItemModalState extends State<AddItemModal> {
               child: ElevatedButton(
                 onPressed: () => Navigator.pop(ctx, true),
                 style: ElevatedButton.styleFrom(backgroundColor: const Color(0xFF7C3AED), foregroundColor: Colors.white),
-                child: const Text('Birlikte Taşı', style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold)),
+                child: const Text('Birlikte Taşı', style: TextStyle(fontSize: _St.yaziM, fontWeight: FontWeight.bold)),
               ),
             ),
           ],
@@ -4668,7 +4701,7 @@ class _AddItemModalState extends State<AddItemModal> {
       final bannerBg = headerHsl.withLightness(0.93).toColor();
       final bannerText = headerHsl.withLightness(0.30).toColor();
 
-      final selectedTable = await showDialog<Map<String, dynamic>>(
+      final selectedTable = await _posDialog<Map<String, dynamic>>(
         context: context,
         barrierDismissible: true,
         builder: (ctx) {
@@ -4681,7 +4714,7 @@ class _AddItemModalState extends State<AddItemModal> {
 
               return Dialog(
                 insetPadding: const EdgeInsets.all(24),
-                shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
+                shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(_St.yaricap)),
                 child: ConstrainedBox(
                   constraints: const BoxConstraints(maxWidth: 1100, maxHeight: 780),
                   child: Column(
@@ -4695,7 +4728,7 @@ class _AddItemModalState extends State<AddItemModal> {
                             colors: [headerColor, headerDarker],
                             begin: Alignment.topLeft, end: Alignment.bottomRight,
                           ),
-                          borderRadius: const BorderRadius.vertical(top: Radius.circular(16)),
+                          borderRadius: const BorderRadius.vertical(top: Radius.circular(_St.yaricap)),
                         ),
                         child: Row(children: [
                           const Icon(Icons.drive_file_move, color: Colors.white, size: 28),
@@ -4706,11 +4739,11 @@ class _AddItemModalState extends State<AddItemModal> {
                               mainAxisSize: MainAxisSize.min,
                               children: [
                                 const Text('Ürünü Taşı',
-                                    style: TextStyle(color: Colors.white, fontSize: 22, fontWeight: FontWeight.w700)),
+                                    style: TextStyle(color: Colors.white, fontSize: _St.yaziL, fontWeight: FontWeight.w700)),
                                 const SizedBox(height: 4),
                                 Text(
                                   '$qty × $productName',
-                                  style: const TextStyle(color: Colors.white, fontSize: 14, fontWeight: FontWeight.w600),
+                                  style: const TextStyle(color: Colors.white, fontSize: _St.yaziS, fontWeight: FontWeight.w600),
                                   maxLines: 1,
                                   overflow: TextOverflow.ellipsis,
                                 ),
@@ -4734,7 +4767,7 @@ class _AddItemModalState extends State<AddItemModal> {
                           Expanded(
                             child: Text(
                               'BOŞ masa seçerseniz YENİ ADİSYON açılır. DOLU masa seçerseniz mevcut adisyona EKLENİR.',
-                              style: TextStyle(fontSize: 13, color: bannerText),
+                              style: TextStyle(fontSize: _St.yaziS, color: bannerText),
                             ),
                           ),
                         ]),
@@ -4782,7 +4815,7 @@ class _AddItemModalState extends State<AddItemModal> {
                                   Icon(Icons.table_restaurant, size: 64, color: Colors.grey.shade300),
                                   const SizedBox(height: 12),
                                   Text('Bu salonda hedef masa yok',
-                                      style: TextStyle(color: Colors.grey.shade500, fontSize: 16)),
+                                      style: TextStyle(color: Colors.grey.shade500, fontSize: _St.yaziM)),
                                 ]),
                               )
                             : GridView.builder(
@@ -4839,7 +4872,7 @@ class _AddItemModalState extends State<AddItemModal> {
                                                   isOccupied ? 'MEVCUTA EKLE' : 'YENİ ADİSYON',
                                                   style: const TextStyle(
                                                     color: Colors.white,
-                                                    fontSize: 9,
+                                                    fontSize: 9, // masa karosu dar: olcek disi birakildi (tasma riski)
                                                     fontWeight: FontWeight.w800,
                                                     letterSpacing: 0.5,
                                                   ),
@@ -4864,7 +4897,7 @@ class _AddItemModalState extends State<AddItemModal> {
                                               child: Text(
                                                 table['section_name']?.toString() ?? '',
                                                 style: TextStyle(
-                                                  fontSize: 12,
+                                                  fontSize: _St.yaziXs,
                                                   color: Colors.grey.shade600,
                                                   fontWeight: FontWeight.w600,
                                                 ),
@@ -4897,7 +4930,7 @@ class _AddItemModalState extends State<AddItemModal> {
                             child: ElevatedButton.icon(
                               onPressed: () => Navigator.pop(ctx),
                               icon: const Icon(Icons.close),
-                              label: const Text('İptal', style: TextStyle(fontSize: 15)),
+                              label: const Text('İptal', style: TextStyle(fontSize: _St.yaziM)),
                               style: ElevatedButton.styleFrom(
                                 backgroundColor: Colors.grey.shade200,
                                 foregroundColor: Colors.black87,
@@ -5001,7 +5034,7 @@ class _AddItemModalState extends State<AddItemModal> {
           candidateTables.any((t) => _safeInt(t['section_id']) == ownSectionId);
       final int? initialSectionId = ownSectionHasCandidates ? ownSectionId : null;
 
-      final selectedTable = await showDialog<Map<String, dynamic>>(
+      final selectedTable = await _posDialog<Map<String, dynamic>>(
         context: context,
         barrierDismissible: true,
         builder: (ctx) {
@@ -5014,7 +5047,7 @@ class _AddItemModalState extends State<AddItemModal> {
 
               return Dialog(
                 insetPadding: const EdgeInsets.all(24),
-                shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
+                shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(_St.yaricap)),
                 child: ConstrainedBox(
                   constraints: const BoxConstraints(maxWidth: 1100, maxHeight: 780),
                   child: Column(
@@ -5028,7 +5061,7 @@ class _AddItemModalState extends State<AddItemModal> {
                             colors: [headerColor, headerDarker],
                             begin: Alignment.topLeft, end: Alignment.bottomRight,
                           ),
-                          borderRadius: const BorderRadius.vertical(top: Radius.circular(16)),
+                          borderRadius: const BorderRadius.vertical(top: Radius.circular(_St.yaricap)),
                         ),
                         child: Row(children: [
                           const Icon(Icons.swap_horiz, color: Colors.white, size: 28),
@@ -5039,11 +5072,11 @@ class _AddItemModalState extends State<AddItemModal> {
                               mainAxisSize: MainAxisSize.min,
                               children: [
                                 const Text('Masa Değiştir / Birleştir',
-                                    style: TextStyle(color: Colors.white, fontSize: 22, fontWeight: FontWeight.w700)),
+                                    style: TextStyle(color: Colors.white, fontSize: _St.yaziL, fontWeight: FontWeight.w700)),
                                 const SizedBox(height: 4),
                                 Text(
                                   'Mevcut: ${widget.table?['section_name'] ?? ''} • Masa ${widget.table?['table_number'] ?? ''}',
-                                  style: const TextStyle(color: Colors.white70, fontSize: 13),
+                                  style: const TextStyle(color: Colors.white70, fontSize: _St.yaziS),
                                 ),
                               ],
                             ),
@@ -5065,7 +5098,7 @@ class _AddItemModalState extends State<AddItemModal> {
                           const Expanded(
                             child: Text(
                               'Dolu masaya transfer ederseniz iki adisyon BİRLEŞTİRİLİR (ürünler tek adisyonda toplanır).',
-                              style: TextStyle(fontSize: 13, color: Color(0xFF78350F)),
+                              style: TextStyle(fontSize: _St.yaziS, color: Color(0xFF78350F)),
                             ),
                           ),
                         ]),
@@ -5114,7 +5147,7 @@ class _AddItemModalState extends State<AddItemModal> {
                                   Icon(Icons.table_restaurant, size: 64, color: Colors.grey.shade300),
                                   const SizedBox(height: 12),
                                   Text('Bu salonda hedef masa yok',
-                                      style: TextStyle(color: Colors.grey.shade500, fontSize: 16)),
+                                      style: TextStyle(color: Colors.grey.shade500, fontSize: _St.yaziM)),
                                 ]),
                               )
                             : GridView.builder(
@@ -5170,7 +5203,7 @@ class _AddItemModalState extends State<AddItemModal> {
                                                   isOccupied ? 'BİRLEŞTİR' : 'BOŞ',
                                                   style: const TextStyle(
                                                     color: Colors.white,
-                                                    fontSize: 10,
+                                                    fontSize: 10, // masa karosu dar: olcek disi birakildi (tasma riski)
                                                     fontWeight: FontWeight.w800,
                                                     letterSpacing: 0.5,
                                                   ),
@@ -5205,7 +5238,7 @@ class _AddItemModalState extends State<AddItemModal> {
                                                 child: Text(
                                                   table['section_name']?.toString() ?? '',
                                                   style: TextStyle(
-                                                    fontSize: 13,
+                                                    fontSize: _St.yaziS,
                                                     color: isOccupied ? Colors.red.shade800 : Colors.grey.shade800,
                                                     fontWeight: FontWeight.w800,
                                                     letterSpacing: 0.2,
@@ -5240,7 +5273,7 @@ class _AddItemModalState extends State<AddItemModal> {
                             child: ElevatedButton.icon(
                               onPressed: () => Navigator.pop(ctx),
                               icon: const Icon(Icons.close),
-                              label: const Text('İptal', style: TextStyle(fontSize: 15)),
+                              label: const Text('İptal', style: TextStyle(fontSize: _St.yaziM)),
                               style: ElevatedButton.styleFrom(
                                 backgroundColor: Colors.grey.shade200,
                                 foregroundColor: Colors.black87,
@@ -5264,18 +5297,18 @@ class _AddItemModalState extends State<AddItemModal> {
       final isMerge = selectedTable['status'] == 'occupied';
       if (isMerge) {
         // Birlestirme onayi
-        final confirm = await showDialog<bool>(
+        final confirm = await _posDialog<bool>(
           context: context,
           builder: (ctx) => AlertDialog(
             title: const Row(children: [
               Icon(Icons.merge_type, color: Colors.orange),
               SizedBox(width: 8),
-              Text('Adisyon Birleştir', style: TextStyle(fontSize: 20)),
+              Text('Adisyon Birleştir', style: TextStyle(fontSize: _St.yaziL)),
             ]),
             content: Text(
               'Mevcut adisyondaki ürünler "Masa ${selectedTable['table_number']}" adisyonuna aktarılacak. '
               'İki adisyon birleşip TEK adisyon haline gelecek. Devam edilsin mi?',
-              style: const TextStyle(fontSize: 14),
+              style: const TextStyle(fontSize: _St.yaziS),
             ),
             actions: [
               TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('İptal')),
@@ -5318,14 +5351,14 @@ class _AddItemModalState extends State<AddItemModal> {
     double? discount;
     String type = 'percentage';
 
-    final result = await showDialog<Map<String, dynamic>>(
+    final result = await _posDialog<Map<String, dynamic>>(
       context: context,
       builder: (ctx) {
         final controller = TextEditingController();
         String localType = 'percentage';
         return StatefulBuilder(
           builder: (ctx, setDialogState) => AlertDialog(
-            title: const Text('İndirim Uygula', style: TextStyle(fontSize: 22)),
+            title: const Text('İndirim Uygula', style: TextStyle(fontSize: _St.yaziL)),
             content: Column(
               mainAxisSize: MainAxisSize.min,
               children: [
@@ -5335,15 +5368,15 @@ class _AddItemModalState extends State<AddItemModal> {
                     Expanded(
                       child: Material(
                         color: localType == 'percentage' ? const Color(0xFFE11D48) : Colors.grey[200],
-                        borderRadius: BorderRadius.circular(8),
+                        borderRadius: BorderRadius.circular(_St.yaricap),
                         child: InkWell(
                           onTap: () => setDialogState(() => localType = 'percentage'),
-                          borderRadius: BorderRadius.circular(8),
+                          borderRadius: BorderRadius.circular(_St.yaricap),
                           splashColor: Colors.white.withOpacity(0.3),
                           child: Container(
                             constraints: const BoxConstraints(minHeight: 56),
                             padding: const EdgeInsets.symmetric(vertical: 14),
-                            child: Center(child: Text('% Yüzde', style: TextStyle(color: localType == 'percentage' ? Colors.white : Colors.black87, fontSize: 16, fontWeight: FontWeight.bold))),
+                            child: Center(child: Text('% Yüzde', style: TextStyle(color: localType == 'percentage' ? Colors.white : Colors.black87, fontSize: _St.yaziM, fontWeight: FontWeight.bold))),
                           ),
                         ),
                       ),
@@ -5352,15 +5385,15 @@ class _AddItemModalState extends State<AddItemModal> {
                     Expanded(
                       child: Material(
                         color: localType == 'amount' ? const Color(0xFFE11D48) : Colors.grey[200],
-                        borderRadius: BorderRadius.circular(8),
+                        borderRadius: BorderRadius.circular(_St.yaricap),
                         child: InkWell(
                           onTap: () => setDialogState(() => localType = 'amount'),
-                          borderRadius: BorderRadius.circular(8),
+                          borderRadius: BorderRadius.circular(_St.yaricap),
                           splashColor: Colors.white.withOpacity(0.3),
                           child: Container(
                             constraints: const BoxConstraints(minHeight: 56),
                             padding: const EdgeInsets.symmetric(vertical: 14),
-                          child: Center(child: Text('₺ Tutar', style: TextStyle(color: localType == 'amount' ? Colors.white : Colors.black87, fontSize: 16, fontWeight: FontWeight.bold))),
+                          child: Center(child: Text('₺ Tutar', style: TextStyle(color: localType == 'amount' ? Colors.white : Colors.black87, fontSize: _St.yaziM, fontWeight: FontWeight.bold))),
                           ),
                         ),
                       ),
@@ -5375,7 +5408,7 @@ class _AddItemModalState extends State<AddItemModal> {
                   textAlign: TextAlign.center,
                   decoration: InputDecoration(
                     hintText: localType == 'percentage' ? '%' : '₺',
-                    border: OutlineInputBorder(borderRadius: BorderRadius.circular(8)),
+                    border: OutlineInputBorder(borderRadius: BorderRadius.circular(_St.yaricap)),
                     contentPadding: const EdgeInsets.symmetric(vertical: 16),
                   ),
                 ),
@@ -5384,14 +5417,14 @@ class _AddItemModalState extends State<AddItemModal> {
             actionsAlignment: MainAxisAlignment.spaceEvenly,
             actionsPadding: const EdgeInsets.fromLTRB(16, 0, 16, 16),
             actions: [
-              SizedBox(width: 140, height: 50, child: ElevatedButton(onPressed: () => Navigator.pop(ctx), style: ElevatedButton.styleFrom(backgroundColor: Colors.grey[300], foregroundColor: Colors.black87), child: const Text('İptal', style: TextStyle(fontSize: 16)))),
+              SizedBox(width: 140, height: 50, child: ElevatedButton(onPressed: () => Navigator.pop(ctx), style: ElevatedButton.styleFrom(backgroundColor: Colors.white, foregroundColor: _St.notr, side: const BorderSide(color: Color(0xFFCBD5E1))), child: const Text('İptal', style: TextStyle(fontSize: _St.yaziM)))),
               SizedBox(width: 160, height: 50, child: ElevatedButton(
                 onPressed: () {
                   final val = double.tryParse(controller.text);
                   if (val != null && val > 0) Navigator.pop(ctx, {'type': localType, 'value': val});
                 },
                 style: ElevatedButton.styleFrom(backgroundColor: const Color(0xFFE11D48), foregroundColor: Colors.white),
-                child: const Text('Uygula', style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold)),
+                child: const Text('Uygula', style: TextStyle(fontSize: _St.yaziM, fontWeight: FontWeight.bold)),
               )),
             ],
           ),
@@ -5401,12 +5434,17 @@ class _AddItemModalState extends State<AddItemModal> {
 
     if (result == null) return;
     try {
-      await widget.apiService.applyDiscount(
+      final indirimSonuc = await widget.apiService.applyDiscount(
         ticketId: widget.ticketId,
         discountType: result['type'],
         discountValue: result['value'],
         waiterId: widget.waiterId,
       );
+      // 1.7.15: sunucu reddi (yuzde > 100, tutar > adisyon, kapali adisyon) "uygulandi" diye gosterilmesin.
+      if (indirimSonuc['success'] != true) {
+        _showError('İndirim uygulanamadı: ${indirimSonuc['error'] ?? 'bilinmeyen hata'}');
+        return;
+      }
       _showSuccess('İndirim uygulandı');
       await _loadTicketItems();
     } catch (e) {
@@ -5418,9 +5456,7 @@ class _AddItemModalState extends State<AddItemModal> {
     if (!mounted) return;
     print('[AddItemModal] ERROR: $message');
     try {
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text(message), backgroundColor: Colors.red),
-      );
+      _posBildirimGoster(context, message, Colors.red);
     } catch (_) {
       // Dialog içinde Scaffold yoksa overlay ile göster
       _showOverlayMessage(message, Colors.red);
@@ -5431,9 +5467,7 @@ class _AddItemModalState extends State<AddItemModal> {
     if (!mounted) return;
     print('[AddItemModal] SUCCESS: $message');
     try {
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text(message), backgroundColor: Colors.green),
-      );
+      _posBildirimGoster(context, message, Colors.green);
     } catch (_) {
       _showOverlayMessage(message, Colors.green);
     }
@@ -5441,18 +5475,20 @@ class _AddItemModalState extends State<AddItemModal> {
 
   void _showOverlayMessage(String message, Color color) {
     final overlay = Overlay.of(context);
+    // 13 Ara 2026: yedek bildirim de urun listesi alaninda (TOPLAM'i kapatmaz)
+    final kenar = posBildirimKenarlari(MediaQuery.maybeOf(context)?.size.width);
     final entry = OverlayEntry(
       builder: (context) => Positioned(
         bottom: 50,
-        left: 50,
-        right: 50,
+        left: kenar.left,
+        right: kenar.right,
         child: Material(
           elevation: 8,
-          borderRadius: BorderRadius.circular(8),
+          borderRadius: BorderRadius.circular(_St.yaricap),
           child: Container(
             padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
-            decoration: BoxDecoration(color: color, borderRadius: BorderRadius.circular(8)),
-            child: Text(message, style: const TextStyle(color: Colors.white, fontSize: 14), textAlign: TextAlign.center),
+            decoration: BoxDecoration(color: color, borderRadius: BorderRadius.circular(_St.yaricap)),
+            child: Text(message, style: const TextStyle(color: Colors.white, fontSize: _St.yaziS), textAlign: TextAlign.center),
           ),
         ),
       ),
@@ -5580,17 +5616,31 @@ class _AddItemModalState extends State<AddItemModal> {
             Expanded(
               child: _isLoading
                   ? Center(child: CircularProgressIndicator(color: theme.primaryColor))
-                  : Row(
+                  // 13 Ara 2026: Listener yalniz parmak kalkinca oto kaydirmayi durdurur (dokunmayi YUTMAZ).
+                  : Listener(
+                      behavior: HitTestBehavior.translucent,
+                      onPointerUp: (_) => _surukleme.durdur(),
+                      onPointerCancel: (_) => _surukleme.durdur(),
+                      child: Row(
                       children: [
                         // 1. SOL: Kategoriler
                         _buildCategoriesPanel(theme),
                         // 2. ORTA-SOL: Ürünler (geniş)
-                        Expanded(flex: 4, child: _buildProductsPanel(theme)),
-                        // 3. ORTA-SAĞ: Adisyon listesi (scroll)
-                        _buildTicketPanel(theme),
+                        Expanded(
+                          flex: 4,
+                          child: Column(
+                            children: [
+                              if (_duzenleModu) _duzenlemeIpucu(),
+                              Expanded(key: const ValueKey<String>('urun_paneli'), child: _buildProductsPanel(theme)),
+                            ],
+                          ),
+                        ),
+                        // 3. ORTA-SAĞ: Adisyon listesi (scroll) — duzenleme modunda kapali
+                        _duzenlemedeKapali(_buildTicketPanel(theme)),
                         // 4. SAĞ: Aksiyon butonları
                         _buildActionPanel(theme),
                       ],
+                    ),
                     ),
             ),
           ],
@@ -5606,7 +5656,7 @@ class _AddItemModalState extends State<AddItemModal> {
     final tableNumber = widget.table?['table_number'] ?? 'Masa ${widget.table?['id'] ?? ''}';
 
     return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
+      padding: const EdgeInsets.symmetric(horizontal: _St.b16, vertical: _St.b12),
       decoration: BoxDecoration(
         color: theme.primaryColor,
         boxShadow: [BoxShadow(color: Colors.black.withOpacity(0.1), blurRadius: 4, offset: const Offset(0, 2))],
@@ -5614,31 +5664,35 @@ class _AddItemModalState extends State<AddItemModal> {
       child: Row(
         children: [
           const Icon(Icons.receipt_long, color: Colors.white, size: 22),
-          const SizedBox(width: 8),
+          const SizedBox(width: _St.b8),
           Text(
             '$sectionName - $tableNumber',
-            style: const TextStyle(color: Colors.white, fontSize: 16, fontWeight: FontWeight.bold),
+            style: const TextStyle(color: Colors.white, fontSize: _St.yaziM, fontWeight: FontWeight.bold),
           ),
-          const SizedBox(width: 16),
+          const SizedBox(width: _St.b16),
           // Arama
           Expanded(
+            // 13 Ara 2026: basliktaki tum kontroller ayni yukseklikte (_kBaslikKontrolYuk) ve ayni hizada
             child: Container(
-              height: 38,
+              height: _kBaslikKontrolYuk,
+              alignment: Alignment.center,
               decoration: BoxDecoration(
                 color: Colors.white.withOpacity(0.2),
-                borderRadius: BorderRadius.circular(8),
+                borderRadius: BorderRadius.circular(12),
               ),
               child: TextField(
                 controller: _searchController,
                 onChanged: _onSearch,
                 onSubmitted: _aramaEnter, // 1.7.13: okuyucu arama kutusuna yazdiysa
-                style: const TextStyle(color: Colors.white, fontSize: 14),
+                style: const TextStyle(color: Colors.white, fontSize: _St.yaziS),
+                textAlignVertical: TextAlignVertical.center,
                 decoration: InputDecoration(
                   hintText: 'Ürün ara...',
-                  hintStyle: TextStyle(color: Colors.white.withOpacity(0.7), fontSize: 14),
+                  hintStyle: TextStyle(color: Colors.white.withOpacity(0.7), fontSize: _St.yaziS),
                   prefixIcon: Icon(Icons.search, color: Colors.white.withOpacity(0.7), size: 20),
                   border: InputBorder.none,
-                  contentPadding: const EdgeInsets.symmetric(vertical: 10),
+                  isDense: true,
+                  contentPadding: EdgeInsets.zero,
                 ),
               ),
             ),
@@ -5646,12 +5700,13 @@ class _AddItemModalState extends State<AddItemModal> {
           if (_barkodAlani) _barkodAlaniWidget(), // 1.7.13
           if (_okutmaBekleyen > 0)
             Padding(
-              padding: const EdgeInsets.only(left: 10),
-              child: Text('Ekleniyor… ($_okutmaBekleyen)', style: const TextStyle(color: Colors.white, fontSize: 12, fontWeight: FontWeight.w600)),
+              padding: const EdgeInsets.only(left: _St.b12),
+              child: Text('Ekleniyor… ($_okutmaBekleyen)', style: const TextStyle(color: Colors.white, fontSize: _St.yaziXs, fontWeight: FontWeight.w600)),
             ),
-          const SizedBox(width: 16),
+          const SizedBox(width: _St.b16),
+          _duzenleDugmeleri(), // 13 Ara 2026: Duzenle / (Varsayilan + Bitti) — kisisel dizilim
           Padding(
-            padding: const EdgeInsets.only(right: 4),
+            padding: const EdgeInsets.only(right: _St.b4),
             child: Material(
               color: Colors.white.withOpacity(0.2),
               borderRadius: BorderRadius.circular(12),
@@ -5661,8 +5716,8 @@ class _AddItemModalState extends State<AddItemModal> {
                 borderRadius: BorderRadius.circular(12),
                 child: const SizedBox(
                   width: 64,
-                  height: 64,
-                  child: Icon(Icons.close, color: Colors.white, size: 36),
+                  height: _kBaslikKontrolYuk,
+                  child: Icon(Icons.close, color: Colors.white, size: 34),
                 ),
               ),
             ),
@@ -5674,8 +5729,12 @@ class _AddItemModalState extends State<AddItemModal> {
 
   // SOL: Kategoriler - 2 sütun
   Widget _buildCategoriesPanel(ThemeProvider theme) {
+    // 13 Ara 2026: bu bilgisayarin kisisel kategori sirasi (build basina BIR kez dizilir).
+    // 'Tumu' ve 'En Cok Tercih Edilenler' sabittir, suruklenmez.
+    final kategoriler = _kategorileriDiz(_categories);
+    final katSira = _duzenleModu ? kategoriler.map(_kimlikAnahtari).toList() : const <String>[];
     return Container(
-      width: 200,
+      width: _kKategoriPanelGen,
       decoration: BoxDecoration(
         color: Colors.grey[100],
         border: Border(right: BorderSide(color: Colors.grey[300]!)),
@@ -5685,33 +5744,34 @@ class _AddItemModalState extends State<AddItemModal> {
           // 1.7.13: En Cok Tercih Edilenler (panelden; liste doluysa)
           if (_favAktif)
             Padding(
-              padding: const EdgeInsets.fromLTRB(6, 6, 6, 0),
+              padding: const EdgeInsets.fromLTRB(_St.b4, _St.b4, _St.b4, 0),
               child: _buildCategoryButton(theme, _TartiBarkod.favKategoriId, 'En Çok Tercih Edilenler', Icons.star, yatay: true),
             ),
           // "Tümü" butonu - tam genişlik
           Padding(
-            padding: const EdgeInsets.fromLTRB(6, 6, 6, 0),
+            padding: const EdgeInsets.fromLTRB(_St.b4, _St.b4, _St.b4, 0),
             child: _buildCategoryButton(theme, null, 'Tümü', Icons.apps, yatay: true),
           ),
           Expanded(
             child: GridView.builder(
-              padding: const EdgeInsets.all(6),
+              // aralar 6 -> 4 (asagi yuvarlandi): kategori hucreleri eskisinden KUCUK olmaz
+              padding: const EdgeInsets.all(_St.b4),
               gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
                 crossAxisCount: 2,
                 childAspectRatio: 1.3,
-                crossAxisSpacing: 6,
-                mainAxisSpacing: 6,
+                crossAxisSpacing: _St.b4,
+                mainAxisSpacing: _St.b4,
               ),
-              itemCount: _categories.length,
+              itemCount: kategoriler.length,
               itemBuilder: (context, index) {
-                final cat = _categories[index];
-                return _buildCategoryButton(
+                final cat = kategoriler[index];
+                return _kategoriHucresi(cat, katSira, _buildCategoryButton(
                   theme,
                   _safeInt(cat['id']),
                   cat['name']?.toString() ?? '',
                   null,
                   emoji: cat['icon']?.toString() ?? '',
-                );
+                ));
               },
             ),
           ),
@@ -5726,20 +5786,23 @@ class _AddItemModalState extends State<AddItemModal> {
   Widget _buildCategoryButton(ThemeProvider theme, int? categoryId, String label, IconData? icon, {String emoji = '', bool yatay = false}) {
     // 22 May 2026: Dokunmatik POS — InkWell ile ripple + min 64 yukseklik
     final isSelected = _selectedCategoryId == categoryId;
+    // 13 Ara 2026: secili kategori = ana renk zemin + PARLAKLIGA gore okunur yazi (ana renk siyah da olsa,
+    // sari da olsa okunur). Secili olmayan: beyaz kart, koyu yazi. Yalniz gorsel.
+    final seciliYazi = _St.ustYazi(theme.primaryColor);
     return Material(
       color: isSelected ? theme.primaryColor : Colors.white,
-      borderRadius: BorderRadius.circular(8),
+      borderRadius: BorderRadius.circular(_St.yaricap),
       elevation: isSelected ? 2 : 0.5,
       shadowColor: isSelected ? theme.primaryColor.withOpacity(0.4) : Colors.black26,
       child: InkWell(
         onTap: () => _selectCategory(categoryId),
-        borderRadius: BorderRadius.circular(8),
+        borderRadius: BorderRadius.circular(_St.yaricap),
         splashColor: theme.primaryColor.withOpacity(0.3),
         highlightColor: theme.primaryColor.withOpacity(0.15),
         child: Container(
           constraints: BoxConstraints(minHeight: yatay ? 44 : 68),
           decoration: BoxDecoration(
-            borderRadius: BorderRadius.circular(8),
+            borderRadius: BorderRadius.circular(_St.yaricap),
             border: Border.all(
               color: isSelected ? theme.primaryColor : Colors.grey[300]!,
               width: isSelected ? 2 : 1,
@@ -5751,18 +5814,18 @@ class _AddItemModalState extends State<AddItemModal> {
                 mainAxisAlignment: MainAxisAlignment.center,
                 children: [
                   if (emoji.isNotEmpty)
-                    Text(emoji, style: const TextStyle(fontSize: 18))
+                    Text(emoji, style: const TextStyle(fontSize: _St.yaziL))
                   else if (icon != null)
-                    Icon(icon, color: isSelected ? Colors.white : Colors.grey[700], size: 19),
-                  const SizedBox(width: 8),
+                    Icon(icon, color: isSelected ? seciliYazi : Colors.grey[700], size: 19),
+                  const SizedBox(width: _St.b8),
                   Flexible(
                     child: Text(
                       label,
                       maxLines: 1,
                       overflow: TextOverflow.ellipsis,
                       style: TextStyle(
-                        color: isSelected ? Colors.white : Colors.grey[800],
-                        fontSize: 13,
+                        color: isSelected ? seciliYazi : Colors.grey[800],
+                        fontSize: _St.yaziS,
                         fontWeight: isSelected ? FontWeight.bold : FontWeight.w600,
                         letterSpacing: 0.2,
                       ),
@@ -5775,22 +5838,22 @@ class _AddItemModalState extends State<AddItemModal> {
             mainAxisAlignment: MainAxisAlignment.center,
             children: [
               if (emoji.isNotEmpty)
-                Text(emoji, style: const TextStyle(fontSize: 20))
+                Text(emoji, style: const TextStyle(fontSize: _St.yaziL))
               else if (icon != null)
-                Icon(icon, color: isSelected ? Colors.white : Colors.grey[700], size: 20),
+                Icon(icon, color: isSelected ? seciliYazi : Colors.grey[700], size: 20),
               const SizedBox(height: 2),
               // Flexible: 2 satir label parent yuksekligini asarsa taşma yerine sıkışır (0.385px overflow fix).
               Flexible(
                 child: Padding(
-                  padding: const EdgeInsets.symmetric(horizontal: 4),
+                  padding: const EdgeInsets.symmetric(horizontal: _St.b4),
                   child: Text(
                     label,
                     textAlign: TextAlign.center,
                     maxLines: 2,
                     overflow: TextOverflow.ellipsis,
                     style: TextStyle(
-                      color: isSelected ? Colors.white : Colors.grey[800],
-                      fontSize: 12,
+                      color: isSelected ? seciliYazi : Colors.grey[800],
+                      fontSize: _St.yaziXs,
                       fontWeight: isSelected ? FontWeight.bold : FontWeight.w600,
                     ),
                   ),
@@ -5811,8 +5874,8 @@ class _AddItemModalState extends State<AddItemModal> {
           mainAxisAlignment: MainAxisAlignment.center,
           children: [
             Icon(Icons.search_off, size: 64, color: Colors.grey[300]),
-            const SizedBox(height: 16),
-            Text('Ürün bulunamadı', style: TextStyle(color: Colors.grey[500], fontSize: 18)),
+            const SizedBox(height: _St.b16),
+            Text('Ürün bulunamadı', style: TextStyle(color: Colors.grey[500], fontSize: _St.yaziL)),
           ],
         ),
       );
@@ -5822,72 +5885,129 @@ class _AddItemModalState extends State<AddItemModal> {
       builder: (context, constraints) {
         // Min 3 sutun garanti: pencere kuculurse urunler o oranda kuculsun
         final crossAxisCount = (constraints.maxWidth / 160).floor().clamp(3, 6);
+        // 13 Ara 2026: duzenleme modunda kartlar dokunmaya kapali; gercek kategoride suruklenebilir.
+        // 13 Ara 2026: acik adisyonda her urunden kac adet var (yalniz GOSTERIM; build basina BIR kez hesaplanir)
+        final adetler = _adisyondakiAdetler();
+        final urunSira = _duzenleModu && _urunDizilimiUygulanir
+            ? _filteredProducts.map(_kimlikAnahtari).toList()
+            : const <String>[];
         return GridView.builder(
-          padding: const EdgeInsets.all(10),
+          // aralar 10 -> 8 (asagi yuvarlandi): urun kartlari eskisinden KUCUK olmaz
+          padding: const EdgeInsets.all(_St.b8),
           gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
             crossAxisCount: crossAxisCount,
             childAspectRatio: widget.showProductImages ? 0.85 : 1.5,
-            crossAxisSpacing: 10,
-            mainAxisSpacing: 10,
+            crossAxisSpacing: _St.b8,
+            mainAxisSpacing: _St.b8,
           ),
           itemCount: _filteredProducts.length,
-          itemBuilder: (context, index) => _buildProductCard(_filteredProducts[index], theme),
+          itemBuilder: (context, index) {
+            final urun = _filteredProducts[index] as Map<String, dynamic>;
+            return _urunHucresi(urun, urunSira, _buildProductCard(urun, theme, adet: adetler[_safeInt(urun['id'])] ?? 0));
+          },
         );
       },
     );
   }
 
-  Widget _buildProductCard(Map<String, dynamic> product, ThemeProvider theme) {
+  /// 13 Ara 2026: acik adisyondaki (iptal EDILMEMIS) kalemlerin urun bazinda adet toplami.
+  /// Yalniz urun kartindaki adet rozetini besler; hicbir hesaba / akisa girmez.
+  Map<int, double> _adisyondakiAdetler() {
+    final m = <int, double>{};
+    try {
+      for (final it in _ticketItems) {
+        if (it is! Map || it['status'] == 'cancelled') continue;
+        // Bolunmus kalem (1 urun N parca satiri): parca satirlari sayilmaz, urun BIR kez sayilir.
+        if (it['split_parent_id'] != null) continue;
+        final pid = _safeInt(it['product_id']);
+        if (pid == null) continue;
+        m[pid] = (m[pid] ?? 0) + _safeDouble(it['quantity'], 1);
+      }
+    } catch (_) {
+      // rozet yalniz bilgi: hata olursa rozetsiz gorunum
+    }
+    return m;
+  }
+
+  Widget _buildProductCard(Map<String, dynamic> product, ThemeProvider theme, {double adet = 0}) {
     final isOutOfStock = product['is_out_of_stock'] == 1 || product['is_out_of_stock'] == true;
     final hasImage = product['image'] != null && product['image'].toString().isNotEmpty;
-    // 1.7.13 gorunum: daha okunakli ad/fiyat, gorselsiz kartta bas harf dairesi (kategori renginde),
-    // tartili urunde terazi, seceneklide isaret; tukenen urun soluk + gri (kirmizi serit yok).
+    // 13 Ara 2026 GORSEL: yumusak golge + yaricap 12; ad en cok 2 satir (ustte), fiyat kalin ve SAG ALTTA;
+    // sol ust kosede "adisyonda kac adet var" rozeti; gorselsiz kartta bas harf dairesi (kategori renginde).
+    // Tartili urunde terazi, seceneklide isaret (sag ust); tukenen urun soluk + gri. onTap AYNI.
     final gorselli = widget.showProductImages && hasImage;
     final renk = _kategoriRengi(product['category_id']);
     final tartili = TartiKurallari.gerekli(product);
     final secenekli = !tartili && (product['variants'] is List) && (product['variants'] as List).isNotEmpty;
     final ad = product['name']?.toString() ?? '';
     final basHarf = ad.trim().isEmpty ? '?' : ad.trim().characters.first.toUpperCase();
+    final fiyatRengi = isOutOfStock ? Colors.grey[600]! : _St.beyazUstunde(theme.primaryColor);
+    final rozetVar = adet > 0.005;
 
-    final metin = Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      mainAxisAlignment: gorselli ? MainAxisAlignment.start : MainAxisAlignment.center,
-      mainAxisSize: MainAxisSize.min,
-      children: [
-        Text(
-          ad,
-          maxLines: 2,
-          overflow: TextOverflow.ellipsis,
-          style: TextStyle(fontWeight: FontWeight.w600, fontSize: 13, height: 1.15,
-              color: isOutOfStock ? Colors.grey[600] : const Color(0xFF1f2937)),
-        ),
-        if (gorselli) const Spacer(),
-        if (!gorselli) const SizedBox(height: 3),
-        Text(
-          isOutOfStock ? 'Tükendi' : _fiyatEtiketi(product), // tartilida "1700 TL/Kg"
-          maxLines: 1,
-          overflow: TextOverflow.ellipsis,
-          style: TextStyle(color: isOutOfStock ? Colors.grey[600] : theme.primaryColor, fontWeight: FontWeight.bold, fontSize: 15),
-        ),
-      ],
-    );
+    final metin = LayoutBuilder(builder: (ctx, kisit) {
+      // Cok alcak kartta (dar pencere) ad tek satira iner: tasma olmaz.
+      // 2 satir ad + fiyat ~52 px ister; gorselsiz kartta ustte rozet/isaret varsa ~18 px daha.
+      final ustBosluk = !gorselli && (rozetVar || tartili || secenekli);
+      final adSatir = kisit.maxHeight >= (ustBosluk ? 70 : 52) ? 2 : 1;
+      return Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Expanded(
+            child: Align(
+              // 13 Ara 2026 (Mustafa): gorselsiz kartta ad ORTALI (gorselli kartta ustte, sola dayali kalir)
+              alignment: gorselli ? Alignment.topLeft : Alignment.center,
+              child: Padding(
+                // sol ust rozet / sag ust isaret adin ustune binmesin
+                padding: gorselli
+                    ? EdgeInsets.zero
+                    : (adSatir == 2
+                        ? EdgeInsets.only(top: ustBosluk ? 18 : 0)
+                        // alcak kart: ad tek satir, rozet/isaret yanina sigsin
+                        : EdgeInsets.only(left: rozetVar ? 30 : 0, right: tartili || secenekli ? 22 : 0)),
+                child: Text(
+                  ad,
+                  maxLines: adSatir,
+                  overflow: TextOverflow.ellipsis,
+                  textAlign: gorselli ? TextAlign.start : TextAlign.center,
+                  style: TextStyle(fontWeight: FontWeight.w600, fontSize: _St.yaziS, height: 1.15,
+                      color: isOutOfStock ? Colors.grey[600] : _St.metin),
+                ),
+              ),
+            ),
+          ),
+          Align(
+            alignment: Alignment.bottomRight,
+            child: FittedBox(
+              fit: BoxFit.scaleDown,
+              alignment: Alignment.bottomRight,
+              child: Text(
+                isOutOfStock ? 'Tükendi' : _fiyatEtiketi(product), // tartilida "1700 TL/Kg"
+                maxLines: 1,
+                style: TextStyle(color: fiyatRengi, fontWeight: FontWeight.w800, fontSize: _St.yaziM),
+              ),
+            ),
+          ),
+        ],
+      );
+    });
 
     return Opacity(
       opacity: isOutOfStock ? 0.55 : 1.0,
       child: Material(
         color: isOutOfStock ? Colors.grey[100] : Colors.white,
-        borderRadius: BorderRadius.circular(10),
-        elevation: isOutOfStock ? 0 : 1.5,
-        shadowColor: Colors.black26,
+        borderRadius: BorderRadius.circular(_St.yaricap),
+        elevation: isOutOfStock ? 0 : 3,
+        shadowColor: Colors.black.withOpacity(0.18),
+        clipBehavior: Clip.antiAlias,
         child: InkWell(
           onTap: isOutOfStock ? null : () => _addProductDirectly(product),
-          borderRadius: BorderRadius.circular(10),
+          borderRadius: BorderRadius.circular(_St.yaricap),
           splashColor: theme.primaryColor.withOpacity(0.2),
           highlightColor: theme.primaryColor.withOpacity(0.08),
           child: Container(
             decoration: BoxDecoration(
-              borderRadius: BorderRadius.circular(10),
-              border: Border.all(color: Colors.grey[200]!),
+              borderRadius: BorderRadius.circular(_St.yaricap),
+              border: Border.all(color: rozetVar ? _St.nakit.withOpacity(0.55) : Colors.grey[200]!, width: rozetVar ? 1.5 : 1),
             ),
             child: Stack(
               children: [
@@ -5898,38 +6018,61 @@ class _AddItemModalState extends State<AddItemModal> {
                           children: [
                             Expanded(
                               flex: 3,
-                              child: ClipRRect(
-                                borderRadius: const BorderRadius.only(topLeft: Radius.circular(10), topRight: Radius.circular(10)),
-                                child: _buildProductImage(product),
-                              ),
+                              child: _buildProductImage(product),
                             ),
-                            Expanded(flex: 2, child: Padding(padding: const EdgeInsets.all(6), child: metin)),
+                            Expanded(flex: 2, child: Padding(padding: const EdgeInsets.fromLTRB(_St.b8, 6, _St.b8, 6), child: metin)),
                           ],
                         )
-                      : Padding(
-                          padding: const EdgeInsets.fromLTRB(8, 6, 6, 6),
-                          child: LayoutBuilder(builder: (ctx, kisit) => Row(
-                            children: [
-                              // dar kartta (1024 px ekran, 6 sutun) daire yer kaplamasin: ad alani daralip tasiyordu
-                              if (kisit.maxWidth >= 132) ...[
-                              Container(
-                                width: 34,
-                                height: 34,
-                                alignment: Alignment.center,
-                                decoration: BoxDecoration(
-                                  color: (isOutOfStock ? Colors.grey : renk).withOpacity(0.14),
-                                  shape: BoxShape.circle,
+                      // 13 Ara 2026 (Mustafa): gorselsiz kartta urun adinin BAS HARF dairesi (kategori renginde) GERI
+                      // geldi (1.7.13 gorunumu). Dar kartta (<132 px) daire yer kaplamaz, ad alani tasmasin.
+                      : LayoutBuilder(builder: (ctx, kisit) => Row(
+                          crossAxisAlignment: CrossAxisAlignment.stretch,
+                          children: [
+                            if (kisit.maxWidth >= 132)
+                              Padding(
+                                padding: const EdgeInsets.only(left: _St.b8),
+                                child: Center(
+                                  child: Container(
+                                    width: 36,
+                                    height: 36,
+                                    alignment: Alignment.center,
+                                    decoration: BoxDecoration(
+                                      color: (isOutOfStock ? Colors.grey : renk).withOpacity(0.14),
+                                      shape: BoxShape.circle,
+                                    ),
+                                    child: Text(basHarf,
+                                        style: TextStyle(fontSize: _St.yaziM, fontWeight: FontWeight.bold,
+                                            color: isOutOfStock ? Colors.grey[600] : renk)),
+                                  ),
                                 ),
-                                child: Text(basHarf,
-                                    style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold, color: isOutOfStock ? Colors.grey[600] : renk)),
                               ),
-                              const SizedBox(width: 8),
-                              ],
-                              Expanded(child: metin),
-                            ],
-                          )),
-                        ),
+                            Expanded(
+                              child: Padding(
+                                padding: const EdgeInsets.fromLTRB(_St.b8, 6, _St.b8, 6),
+                                child: metin,
+                              ),
+                            ),
+                          ],
+                        )),
                 ),
+                if (rozetVar)
+                  Positioned(
+                    top: 4,
+                    left: gorselli ? 4 : 8,
+                    child: Container(
+                      key: ValueKey<String>('adet_${_safeInt(product['id'])}'),
+                      constraints: const BoxConstraints(minWidth: 22),
+                      padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+                      decoration: BoxDecoration(
+                        color: _St.nakit,
+                        borderRadius: BorderRadius.circular(999),
+                        boxShadow: [BoxShadow(color: Colors.black.withOpacity(0.18), blurRadius: 3, offset: const Offset(0, 1))],
+                      ),
+                      child: Text('${_St.adetMetni(adet)}×',
+                          textAlign: TextAlign.center,
+                          style: const TextStyle(color: Colors.white, fontSize: _St.yaziXs, fontWeight: FontWeight.w800, height: 1.1)),
+                    ),
+                  ),
                 if (tartili || secenekli)
                   Positioned(
                     top: 4,
@@ -5967,7 +6110,7 @@ class _AddItemModalState extends State<AddItemModal> {
     final hasItems = activeItems.isNotEmpty;
 
     return Container(
-      width: 280,
+      width: _kAdisyonPanelGen,
       decoration: BoxDecoration(
         color: Colors.white,
         border: Border(left: BorderSide(color: Colors.grey[300]!)),
@@ -5977,7 +6120,7 @@ class _AddItemModalState extends State<AddItemModal> {
         children: [
           // Başlık
           Container(
-            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+            padding: const EdgeInsets.symmetric(horizontal: _St.b12, vertical: _St.b12),
             decoration: BoxDecoration(
               color: Colors.grey[50],
               border: Border(bottom: BorderSide(color: Colors.grey[200]!)),
@@ -5985,9 +6128,9 @@ class _AddItemModalState extends State<AddItemModal> {
             child: Row(
               children: [
                 Icon(Icons.receipt_long, size: 16, color: theme.primaryColor),
-                const SizedBox(width: 6),
-                Text('Adisyon', style: TextStyle(fontSize: 14, fontWeight: FontWeight.bold, color: Colors.grey[800])),
-                const SizedBox(width: 8),
+                const SizedBox(width: _St.b8),
+                Text('Adisyon', style: TextStyle(fontSize: _St.yaziS, fontWeight: FontWeight.bold, color: Colors.grey[800])),
+                const SizedBox(width: _St.b8),
                 // 2 Agu 2026 (Mustafa): "Tumunu Gor" rozeti — masadaki TUM urunleri
                 // ADETLERI BIRLESTIRILMIS halde gosterir (4 ayri "Cay" yerine "4x Cay").
                 // SALT OKUNUR pop-up: hicbir kalem/tutar/akis degismez, garsona kolaylik.
@@ -5999,12 +6142,12 @@ class _AddItemModalState extends State<AddItemModal> {
                       onTap: () => _tumunuGorDialog(theme),
                       borderRadius: BorderRadius.circular(20),
                       child: Padding(
-                        padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 4),
+                        padding: const EdgeInsets.symmetric(horizontal: _St.b8, vertical: _St.b4),
                         child: Row(mainAxisSize: MainAxisSize.min, children: [
                           Icon(Icons.list_alt_rounded, size: 13, color: theme.primaryColor),
-                          const SizedBox(width: 4),
+                          const SizedBox(width: _St.b4),
                           Text('Tümünü Gör',
-                              style: TextStyle(fontSize: 11, fontWeight: FontWeight.w700,
+                              style: TextStyle(fontSize: _St.yaziXs, fontWeight: FontWeight.w700,
                                   color: theme.primaryColor, letterSpacing: 0.2)),
                         ]),
                       ),
@@ -6012,12 +6155,12 @@ class _AddItemModalState extends State<AddItemModal> {
                   ),
                 const Spacer(),
                 Container(
-                  padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
+                  padding: const EdgeInsets.symmetric(horizontal: _St.b8, vertical: 2),
                   decoration: BoxDecoration(
                     color: theme.primaryColor.withOpacity(0.1),
                     borderRadius: BorderRadius.circular(12),
                   ),
-                  child: Text('${activeItems.length}', style: TextStyle(color: theme.primaryColor, fontWeight: FontWeight.bold, fontSize: 12)),
+                  child: Text('${activeItems.length}', style: TextStyle(color: theme.primaryColor, fontWeight: FontWeight.bold, fontSize: _St.yaziXs)),
                 ),
               ],
             ),
@@ -6031,8 +6174,8 @@ class _AddItemModalState extends State<AddItemModal> {
                       mainAxisAlignment: MainAxisAlignment.center,
                       children: [
                         Icon(Icons.restaurant_menu, size: 36, color: Colors.grey[300]),
-                        const SizedBox(height: 8),
-                        Text('Henüz ürün eklenmedi', style: TextStyle(color: Colors.grey[400], fontSize: 12)),
+                        const SizedBox(height: _St.b8),
+                        Text('Henüz ürün eklenmedi', style: TextStyle(color: Colors.grey[400], fontSize: _St.yaziXs)),
                       ],
                     ),
                   )
@@ -6049,8 +6192,13 @@ class _AddItemModalState extends State<AddItemModal> {
           ),
 
           // Toplam + ödeme durumu
+          // 13 Ara 2026 GORSEL: ara toplam / indirim / combo / ikram / zayi INCE ikincil satirlar olarak ustte;
+          // en altta panele SABIT, bir bakista okunan "ÖDENECEK" bandi. Rakamlar ESKISIYLE AYNI getter'lardan
+          // gelir (_ticketTotal, _paidTotal, _kalanTahsil, _ticketDiscount, _comboDiscount, _ikramTotal, _zayiTotal):
+          // yalniz yerlesim degisti, hesap degismedi.
           Container(
-            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+            width: double.infinity,
+            padding: const EdgeInsets.fromLTRB(_St.b12, _St.b8, _St.b12, _St.b4),
             decoration: BoxDecoration(
               color: Colors.grey[50],
               border: Border(top: BorderSide(color: Colors.grey[200]!)),
@@ -6061,25 +6209,25 @@ class _AddItemModalState extends State<AddItemModal> {
                   Row(
                     mainAxisAlignment: MainAxisAlignment.spaceBetween,
                     children: [
-                      Text('Ödenen', style: TextStyle(fontSize: 11, color: Colors.green[700])),
-                      Text('${_paidTotal.toStringAsFixed(2)} TL', style: TextStyle(fontSize: 11, fontWeight: FontWeight.bold, color: Colors.green[700])),
+                      Text('Toplam', style: TextStyle(fontSize: _St.yaziXs, color: Colors.grey[700])),
+                      Text('${_ticketTotal.toStringAsFixed(2)} TL', style: TextStyle(fontSize: _St.yaziXs, fontWeight: FontWeight.bold, color: Colors.grey[700])),
                     ],
                   ),
                   Row(
                     mainAxisAlignment: MainAxisAlignment.spaceBetween,
                     children: [
-                      Text('Kalan', style: TextStyle(fontSize: 11, color: Colors.orange[700])),
-                      Text('${_kalanTahsil.toStringAsFixed(2)} TL', style: TextStyle(fontSize: 11, fontWeight: FontWeight.bold, color: Colors.orange[700])),
+                      Text('Ödenen', style: TextStyle(fontSize: _St.yaziXs, color: Colors.green[700])),
+                      Text('${_paidTotal.toStringAsFixed(2)} TL', style: TextStyle(fontSize: _St.yaziXs, fontWeight: FontWeight.bold, color: Colors.green[700])),
                     ],
                   ),
-                  const SizedBox(height: 4),
+                  const SizedBox(height: _St.b4),
                 ],
                 if (_ticketDiscount > 0) ...[
                   Row(
                     mainAxisAlignment: MainAxisAlignment.spaceBetween,
                     children: [
-                      Text('Ara Toplam', style: TextStyle(fontSize: 11, color: Colors.grey[600])),
-                      Text('${_ticketSubtotal.toStringAsFixed(2)} TL', style: TextStyle(fontSize: 11, color: Colors.grey[600])),
+                      Text('Ara Toplam', style: TextStyle(fontSize: _St.yaziXs, color: Colors.grey[600])),
+                      Text('${_ticketSubtotal.toStringAsFixed(2)} TL', style: TextStyle(fontSize: _St.yaziXs, color: Colors.grey[600])),
                     ],
                   ),
                   Row(
@@ -6089,12 +6237,12 @@ class _AddItemModalState extends State<AddItemModal> {
                         _ticketDiscountType == 'percentage'
                             ? 'İndirim (%${(_ticketSubtotal > 0 ? (_ticketDiscount / _ticketSubtotal * 100) : 0).toStringAsFixed(0)})'
                             : 'İndirim',
-                        style: TextStyle(fontSize: 11, color: Colors.red[700]),
+                        style: TextStyle(fontSize: _St.yaziXs, color: Colors.red[700]),
                       ),
-                      Text('-${_ticketDiscount.toStringAsFixed(2)} TL', style: TextStyle(fontSize: 11, fontWeight: FontWeight.bold, color: Colors.red[700])),
+                      Text('-${_ticketDiscount.toStringAsFixed(2)} TL', style: TextStyle(fontSize: _St.yaziXs, fontWeight: FontWeight.bold, color: Colors.red[700])),
                     ],
                   ),
-                  const SizedBox(height: 4),
+                  const SizedBox(height: _St.b4),
                 ],
                 // COMBO FAZ4: combo indirim satiri (manuel indirim yoksa ara toplam da goster)
                 if (_comboDiscount > 0) ...[
@@ -6102,20 +6250,20 @@ class _AddItemModalState extends State<AddItemModal> {
                     Row(
                       mainAxisAlignment: MainAxisAlignment.spaceBetween,
                       children: [
-                        Text('Ara Toplam', style: TextStyle(fontSize: 11, color: Colors.grey[600])),
-                        Text('${_ticketSubtotal.toStringAsFixed(2)} TL', style: TextStyle(fontSize: 11, color: Colors.grey[600])),
+                        Text('Ara Toplam', style: TextStyle(fontSize: _St.yaziXs, color: Colors.grey[600])),
+                        Text('${_ticketSubtotal.toStringAsFixed(2)} TL', style: TextStyle(fontSize: _St.yaziXs, color: Colors.grey[600])),
                       ],
                     ),
                   ..._comboResult.breakdown.where((b) => b.amount > 0).map((b) => Row(
                         mainAxisAlignment: MainAxisAlignment.spaceBetween,
                         children: [
                           Text('Combo (${b.label})',
-                              style: TextStyle(fontSize: 11, color: Colors.orange[800])),
+                              style: TextStyle(fontSize: _St.yaziXs, color: Colors.orange[800])),
                           Text('-${b.amount.toStringAsFixed(2)} TL',
-                              style: TextStyle(fontSize: 11, fontWeight: FontWeight.bold, color: Colors.orange[800])),
+                              style: TextStyle(fontSize: _St.yaziXs, fontWeight: FontWeight.bold, color: Colors.orange[800])),
                         ],
                       )),
-                  const SizedBox(height: 4),
+                  const SizedBox(height: _St.b4),
                 ],
                 // 3 Agu 2026 IKRAM: ikram dusumu satiri (indirim/combo yoksa Ara Toplam da goster)
                 if (_ikramTotal > 0) ...[
@@ -6123,16 +6271,16 @@ class _AddItemModalState extends State<AddItemModal> {
                     Row(
                       mainAxisAlignment: MainAxisAlignment.spaceBetween,
                       children: [
-                        Text('Ara Toplam', style: TextStyle(fontSize: 11, color: Colors.grey[600])),
-                        Text('${_ticketSubtotal.toStringAsFixed(2)} TL', style: TextStyle(fontSize: 11, color: Colors.grey[600])),
+                        Text('Ara Toplam', style: TextStyle(fontSize: _St.yaziXs, color: Colors.grey[600])),
+                        Text('${_ticketSubtotal.toStringAsFixed(2)} TL', style: TextStyle(fontSize: _St.yaziXs, color: Colors.grey[600])),
                       ],
                     ),
                   Row(
                     mainAxisAlignment: MainAxisAlignment.spaceBetween,
                     children: [
-                      Text(_zayiTotal > 0 && (_ikramTotal - _zayiTotal) < 0.005 ? 'Zayi' : 'İkram', style: TextStyle(fontSize: 11, color: const Color(0xFFEA580C))),
+                      Text(_zayiTotal > 0 && (_ikramTotal - _zayiTotal) < 0.005 ? 'Zayi' : 'İkram', style: TextStyle(fontSize: _St.yaziXs, color: const Color(0xFFEA580C))),
                       Text('-${((_zayiTotal > 0 && (_ikramTotal - _zayiTotal) < 0.005) ? _zayiTotal : (_ikramTotal - _zayiTotal)).toStringAsFixed(2)} TL',
-                          style: const TextStyle(fontSize: 11, fontWeight: FontWeight.bold, color: Color(0xFFEA580C))),
+                          style: const TextStyle(fontSize: _St.yaziXs, fontWeight: FontWeight.bold, color: Color(0xFFEA580C))),
                     ],
                   ),
                   // 1.7.13 ZAYI: ikram da varsa zayi AYRI satir (TOPLAM formulu degismez; _ikramTotal ikisini de icerir)
@@ -6140,24 +6288,55 @@ class _AddItemModalState extends State<AddItemModal> {
                     Row(
                       mainAxisAlignment: MainAxisAlignment.spaceBetween,
                       children: [
-                        const Text('Zayi', style: TextStyle(fontSize: 11, color: Color(0xFFB91C1C))),
+                        const Text('Zayi', style: TextStyle(fontSize: _St.yaziXs, color: Color(0xFFB91C1C))),
                         Text('-${_zayiTotal.toStringAsFixed(2)} TL',
-                            style: const TextStyle(fontSize: 11, fontWeight: FontWeight.bold, color: Color(0xFFB91C1C))),
+                            style: const TextStyle(fontSize: _St.yaziXs, fontWeight: FontWeight.bold, color: Color(0xFFB91C1C))),
                       ],
                     ),
-                  const SizedBox(height: 4),
+                  const SizedBox(height: _St.b4),
                 ],
-                Row(
-                  mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                  children: [
-                    Text('TOPLAM', style: TextStyle(fontSize: 14, fontWeight: FontWeight.bold, color: Colors.grey[800])),
-                    Text('${_ticketTotal.toStringAsFixed(2)} TL', style: TextStyle(fontSize: 18, fontWeight: FontWeight.bold, color: theme.primaryColor)),
-                  ],
-                ),
               ],
             ),
           ),
+          _odenecekBandi(theme),
 
+        ],
+      ),
+    );
+  }
+
+  /// 13 Ara 2026 GORSEL: adisyon panelinin altina sabit "ÖDENECEK" bandi. Tutar: parca odeme yapilmissa
+  /// kalan tahsilat (_kalanTahsil — eskiden "Kalan" satiri), yoksa _ticketTotal (eskiden "TOPLAM" satiri).
+  /// Zemin isletme ana rengi; yazi rengi parlakliga gore secilir (ana renk siyah ya da cok acik olsa da okunur).
+  Widget _odenecekBandi(ThemeProvider theme) {
+    final zemin = theme.primaryColor;
+    final yazi = _St.ustYazi(zemin);
+    final parcaOdendi = _paidTotal > 0;
+    final tutar = parcaOdendi ? _kalanTahsil : _ticketTotal;
+    return Container(
+      key: const ValueKey<String>('odenecek_bandi'),
+      width: double.infinity,
+      padding: const EdgeInsets.symmetric(horizontal: _St.b12, vertical: _St.b12),
+      decoration: BoxDecoration(
+        color: zemin,
+        boxShadow: [BoxShadow(color: Colors.black.withOpacity(0.18), blurRadius: 8, offset: const Offset(0, -2))],
+      ),
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.center,
+        children: [
+          Text(parcaOdendi ? 'KALAN\nÖDENECEK' : 'ÖDENECEK',
+              style: TextStyle(fontSize: _St.yaziXs, fontWeight: FontWeight.w800, letterSpacing: 0.8, height: 1.2, color: yazi.withOpacity(0.85))),
+          const SizedBox(width: _St.b8),
+          Expanded(
+            child: FittedBox(
+              fit: BoxFit.scaleDown,
+              alignment: Alignment.centerRight,
+              child: Text('${tutar.toStringAsFixed(2)} TL',
+                  key: const ValueKey<String>('odenecek_tutar'),
+                  maxLines: 1,
+                  style: TextStyle(fontSize: _St.yaziToplam, fontWeight: FontWeight.w900, height: 1.0, color: yazi)),
+            ),
+          ),
         ],
       ),
     );
@@ -6169,34 +6348,46 @@ class _AddItemModalState extends State<AddItemModal> {
     final activeItems = _ticketItems.where((i) => i['status'] != 'cancelled').toList();
     final hasItems = activeItems.isNotEmpty;
 
+    // 13 Ara 2026 GORSEL — RENK = ANLAM (yalniz 'color' / 'notr' degisti; kosul, yetki ve onTap AYNI):
+    //   odeme/kapatma : yesil (nakit) ve mavi (kart) ailesi; panelden gelen odeme yontemleri mavi aile
+    //   geri alinamaz : kirmizi (Urun Iptal, Adisyon Iptal, Zayi)
+    //   mutfak / fis  : isletme ana rengi (Mutfak, gitmeyen kalem varsa ESKISI GIBI kirmizi + adet: _mutfakRengi)
+    //   digerleri     : beyaz kart ustunde notr (slate) ikon
+    // Ana renk kirmiziya yakinsa (or. #dc2626) Mutfak'in 'gitmeyen var' KIRMIZISI ayirt edilemezdi ve
+    // Mutfak/Yazdir 'geri alinamaz' grubuna benzerdi -> o durumda koyu notr renk kullanilir.
+    final anaRenk = _St.fisRengi(theme.primaryColor);
     // Buton liste yapisini bir kerede tanimla (group: 1-4)
+    // 13 Ara 2026 KISISEL DIZILIM: her dugmenin SABIT bir dizilimAnahtari var (etiket 'Mutfak • 3' gibi
+    // degisse de anahtar ayni). Listeler asagida _dugmeleriDiz ile yalniz SIRALANIR; kosul/yetki/onTap AYNI.
     final btnGroup1 = <Widget>[
-      _buildActionBtnVertical(icon: Icons.edit_note_rounded, label: 'Not Ekle', color: Colors.blueGrey, onTap: hasItems && _selectedItemId != null ? _openNoteDialog : null),
+      _buildActionBtnVertical(icon: Icons.edit_note_rounded, dizilimAnahtari: 'not', label: 'Not Ekle', color: _St.notr, notr: true, onTap: hasItems && _selectedItemId != null ? _openNoteDialog : null),
       _buildActionBtnVertical(
         icon: Icons.tune_rounded,
-        label: 'Varyant',
-        color: const Color(0xFFF59E0B),
+        dizilimAnahtari: 'varyant', label: 'Varyant',
+        color: _St.notr,
+        notr: true,
         onTap: hasItems && _selectedItemId != null && _variantsForSelectedItem().isNotEmpty
             ? _openVariantDialogForSelected
             : null,
       ),
-      _buildActionBtnVertical(icon: Icons.close_rounded, label: 'Ürün İptal', color: Colors.red[400]!, onTap: hasItems && _selectedItemId != null && (_hasPermission('cancel_item') || _hasPermission('cancel_item_unprinted')) ? _cancelSelectedItem : null),
+      _buildActionBtnVertical(icon: Icons.close_rounded, dizilimAnahtari: 'urun_iptal', label: 'Ürün İptal', color: _St.tehlike, onTap: hasItems && _selectedItemId != null && (_hasPermission('cancel_item') || _hasPermission('cancel_item_unprinted')) ? _cancelSelectedItem : null),
       _buildActionBtnVertical(
         icon: Icons.drive_file_move_rounded,
-        label: 'Ürün Taşı',
-        color: const Color(0xFF7C3AED),
+        dizilimAnahtari: 'urun_tasi', label: 'Ürün Taşı',
+        color: _St.notr,
+        notr: true,
         onTap: hasItems && _selectedItemId != null && _hasPermission('move_item') ? _moveSelectedItem : null,
       ),
-      _buildActionBtnVertical(icon: Icons.restaurant_rounded, label: _mutfakEtiketi, color: _mutfakRengi, onTap: hasItems && _hasPermission('print_receipt') ? _sendToKitchen : null),
-      _buildActionBtnVertical(icon: Icons.print_rounded, label: 'Yazdır', color: Colors.blueGrey, onTap: hasItems && _hasPermission('print_receipt') ? _printTicket : null),
+      _buildActionBtnVertical(icon: Icons.restaurant_rounded, dizilimAnahtari: 'mutfak', label: _mutfakEtiketi, color: _mutfagaGitmeyenAdet > 0 ? _mutfakRengi : anaRenk, onTap: hasItems && _hasPermission('print_receipt') ? _sendToKitchen : null),
+      _buildActionBtnVertical(icon: Icons.print_rounded, dizilimAnahtari: 'yazdir', label: 'Yazdır', color: anaRenk, onTap: hasItems && _hasPermission('print_receipt') ? _printTicket : null),
     ];
 
     final btnGroup2 = <Widget>[
       if (_hasPermission('apply_discount'))
-        _buildActionBtnVertical(icon: Icons.percent_rounded, label: 'İndirim', color: const Color(0xFFE11D48), onTap: hasItems ? _openDiscountDialog : null),
+        _buildActionBtnVertical(icon: Icons.percent_rounded, dizilimAnahtari: 'indirim', label: 'İndirim', color: _St.notr, notr: true, onTap: hasItems ? _openDiscountDialog : null),
       if (_hasPermission('transfer_table'))
-        _buildActionBtnVertical(icon: Icons.swap_horiz_rounded, label: 'Masa Değiştir', color: const Color(0xFF0EA5E9), onTap: hasItems ? _transferTable : null),
-      _buildActionBtnVertical(icon: Icons.splitscreen_rounded, label: 'Parçalı Ödeme', color: const Color(0xFF7C3AED), onTap: hasItems && _hasPermission('close_ticket') ? _openPartialPayment : null),
+        _buildActionBtnVertical(icon: Icons.swap_horiz_rounded, dizilimAnahtari: 'masa_degistir', label: 'Masa Değiştir', color: _St.notr, notr: true, onTap: hasItems ? _transferTable : null),
+      _buildActionBtnVertical(icon: Icons.splitscreen_rounded, dizilimAnahtari: 'parcali_odeme', label: 'Parçalı Ödeme', color: _St.odemeDiger, onTap: hasItems && _hasPermission('close_ticket') ? _openPartialPayment : null),
       // 3 Agu 2026 (Mustafa: "parcali odeme yaninda yok buton halen") — IKRAM'i once
       // sadece "Tumunu Gor" pop-up'ina koymustum; Mustafa'nin baktigi yer SAGDAKI ANA
       // MENU. Parcali Odeme'nin HEMEN YANINA buraya da eklendi. Ayni akis, ayni
@@ -6209,32 +6400,34 @@ class _AddItemModalState extends State<AddItemModal> {
       if (_hasPermission('ikram'))
         _buildActionBtnVertical(
           icon: Icons.card_giftcard_rounded,
-          label: 'İkram',
-          color: const Color(0xFFEA580C),
+          dizilimAnahtari: 'ikram', label: 'İkram',
+          color: _St.notr,
+          notr: true,
           onTap: hasItems && widget.apiService.isOnline ? () => _openIkramFlow() : null,
         ),
       // 1.7.13 ZAYI: ikramin yaninda, AYRI yetki ('zayi'). Musteri odemez; raporda ayri satir; fiste basilmaz.
       if (_hasPermission('zayi'))
         _buildActionBtnVertical(
           icon: Icons.delete_sweep_rounded,
-          label: 'Zayi',
-          color: const Color(0xFFB91C1C),
+          dizilimAnahtari: 'zayi', label: 'Zayi',
+          color: _St.tehlike,
           onTap: hasItems && widget.apiService.isOnline ? () => _openZayiFlow() : null,
         ),
     ];
 
     final btnGroup3 = <Widget>[
-      _buildActionBtnVertical(icon: Icons.payments_rounded, label: 'Nakit Kapat', color: theme.primaryColor, onTap: hasItems && _hasPermission('close_ticket') ? () => _closeTicket('cash') : null),
-      _buildActionBtnVertical(icon: Icons.credit_card_rounded, label: 'Kart Kapat', color: const Color(0xFF3B82F6), onTap: hasItems && _hasPermission('close_ticket') ? () => _closeTicket('credit_card') : null),
-      _buildActionBtnVertical(icon: Icons.receipt_long_rounded, label: 'Yaz+Nakit', color: const Color(0xFF059669), onTap: hasItems && _hasPermission('close_ticket') && _hasPermission('print_receipt') ? () => _printAndCloseTicket('cash') : null),
-      _buildActionBtnVertical(icon: Icons.receipt_long_rounded, label: 'Yaz+Kart', color: const Color(0xFF2563EB), onTap: hasItems && _hasPermission('close_ticket') && _hasPermission('print_receipt') ? () => _printAndCloseTicket('credit_card') : null),
+      _buildActionBtnVertical(icon: Icons.payments_rounded, dizilimAnahtari: 'nakit_kapat', label: 'Nakit Kapat', color: _St.nakit, onTap: hasItems && _hasPermission('close_ticket') ? () => _closeTicket('cash') : null),
+      _buildActionBtnVertical(icon: Icons.credit_card_rounded, dizilimAnahtari: 'kart_kapat', label: 'Kart Kapat', color: _St.kart, onTap: hasItems && _hasPermission('close_ticket') ? () => _closeTicket('credit_card') : null),
+      _buildActionBtnVertical(icon: Icons.receipt_long_rounded, dizilimAnahtari: 'yaz_nakit', label: 'Yaz+Nakit', color: _St.nakit, onTap: hasItems && _hasPermission('close_ticket') && _hasPermission('print_receipt') ? () => _printAndCloseTicket('cash') : null),
+      _buildActionBtnVertical(icon: Icons.receipt_long_rounded, dizilimAnahtari: 'yaz_kart', label: 'Yaz+Kart', color: _St.kart, onTap: hasItems && _hasPermission('close_ticket') && _hasPermission('print_receipt') ? () => _printAndCloseTicket('credit_card') : null),
       // 15 Tem 2026: Panelden gelen DİNAMİK ödeme yöntemleri (nakit/kart hariç). Her biri "X Kapat".
       // Kod (code) backend'e payment_method olarak gider; display_name fiş/dialog etiketinde kullanılır.
       for (final pm in _dynamicPaymentMethods)
         _buildActionBtnVertical(
           icon: Icons.account_balance_wallet_rounded,
+          dizilimAnahtari: 'pm_${pm['code']}',
           label: '${pm['display_name']} Kapat',
-          color: const Color(0xFF7C3AED),
+          color: _St.odemeDiger,
           onTap: hasItems && _hasPermission('close_ticket')
               ? () => _closeTicket(pm['code'] as String, methodLabel: pm['display_name'] as String?)
               : null,
@@ -6243,39 +6436,31 @@ class _AddItemModalState extends State<AddItemModal> {
 
     final btnGroup4 = <Widget>[
       if (_hasPermission('void_ticket'))
-        _buildActionBtnVertical(icon: Icons.delete_outline_rounded, label: 'Adisyon İptal', color: const Color(0xFFDC2626), onTap: _voidTicket),
+        _buildActionBtnVertical(icon: Icons.delete_outline_rounded, dizilimAnahtari: 'adisyon_iptal', label: 'Adisyon İptal', color: _St.tehlike, onTap: _voidTicket),
     ];
 
     // 2 Agu 2026: SADECE GORSEL — grup ayraci yerine kucuk baslikli boluculer
     // (URUN / ADISYON / ODEME). Buton listesi, kosullar ve onTap'ler BIREBIR aynidir.
     return Container(
-      width: 240,
+      width: _kIslemPanelGen,
       decoration: const BoxDecoration(
         color: Color(0xFFF8FAFC),
         border: Border(left: BorderSide(color: Color(0xFFE2E8F0))),
       ),
       child: SingleChildScrollView(
-        padding: const EdgeInsets.fromLTRB(8, 6, 8, 10),
+        padding: const EdgeInsets.fromLTRB(_St.b8, _St.b8, _St.b8, _St.b12),
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: [
-            _buildActionGroupHeader('ÜRÜN İŞLEMLERİ'),
-            _buildActionGrid(btnGroup1),
-            if (btnGroup2.isNotEmpty) ...[
-              const SizedBox(height: 12),
-              _buildActionGroupHeader('ADİSYON'),
-              _buildActionGrid(btnGroup2),
-            ],
-            const SizedBox(height: 12),
-            _buildActionGroupHeader('ÖDEME'),
-            _buildActionGrid(btnGroup3),
-            if (btnGroup4.isNotEmpty) ...[
-              const SizedBox(height: 14),
-              Divider(color: Colors.grey[300], height: 1),
-              const SizedBox(height: 10),
-              _buildActionGrid(btnGroup4),
-            ],
-          ],
+          // 13 Ara 2026 KISISEL DIZILIM: GRUPLARIN kendi sirasi da bu bilgisayara ozel degistirilebilir
+          // (duzenleme modunda grup basligi suruklenir) ve dugmeler gruplar ARASINDA tasinabilir.
+          // Varsayilan sira ve gorunum eskisiyle BIREBIR; bos grup (yetki yok / dugmeleri baska gruba
+          // tasinmis) normal modda hic cizilmez. Dugmelerin kosul/yetki/onTap'i yukarida, DEGISMEDI.
+          children: _gruplariDiz([
+            _DugmeGrubu('urun', 'ÜRÜN İŞLEMLERİ', btnGroup1),
+            _DugmeGrubu('adisyon', 'ADİSYON', btnGroup2),
+            _DugmeGrubu('odeme', 'ÖDEME', btnGroup3),
+            _DugmeGrubu('iptal', 'İPTAL', btnGroup4, ayracli: true),
+          ]),
         ),
       ),
     );
@@ -6284,19 +6469,19 @@ class _AddItemModalState extends State<AddItemModal> {
   /// 2 Agu 2026: Aksiyon paneli grup basligi (sadece gorsel ayrac; davranis yok).
   Widget _buildActionGroupHeader(String metin) {
     return Padding(
-      padding: const EdgeInsets.only(left: 2, bottom: 6),
+      padding: const EdgeInsets.only(left: 2, bottom: _St.b8),
       child: Row(
         children: [
           Text(
             metin,
             style: const TextStyle(
-              fontSize: 9.5,
+              fontSize: _St.yaziXs,
               fontWeight: FontWeight.w800,
               letterSpacing: 0.8,
               color: Color(0xFF94A3B8),
             ),
           ),
-          const SizedBox(width: 8),
+          const SizedBox(width: _St.b8),
           Expanded(child: Container(height: 1, color: const Color(0xFFE2E8F0))),
         ],
       ),
@@ -6308,7 +6493,7 @@ class _AddItemModalState extends State<AddItemModal> {
     return LayoutBuilder(
       builder: (ctx, c) {
         // 2-sutun: her buton (toplamGenislik - aralarGap) / 2
-        const spacing = 6.0;
+        const spacing = _St.b4; // 6 -> 4: dugme hucreleri eskisinden KUCUK olmaz
         final cellW = (c.maxWidth - spacing) / 2;
         return Wrap(
           spacing: spacing,
@@ -6342,16 +6527,21 @@ class _AddItemModalState extends State<AddItemModal> {
   String get _mutfakEtiketi { final n = _mutfagaGitmeyenAdet; return n > 0 ? 'Mutfak • $n' : 'Mutfak'; }
   Color get _mutfakRengi => _mutfagaGitmeyenAdet > 0 ? const Color(0xFFDC2626) : const Color(0xFFF59E0B);
 
-  Widget _buildActionBtnVertical({required IconData icon, required String label, required Color color, VoidCallback? onTap}) {
+  Widget _buildActionBtnVertical({required IconData icon, required String label, required Color color, VoidCallback? onTap, String? dizilimAnahtari, bool notr = false}) {
     // 22 May 2026: Dokunmatik POS icin iyilestirme (InkWell ripple + min 60 yukseklik).
     // 2 Agu 2026: SADECE GORSEL yenileme (Mustafa: "daha pro"). Davranis AYNEN korundu.
     // - Beyaz kart yuzeyi + yumusak golge (derinlik) — eski %10 tint dolgu yerine
     // - Ikon, renk degradeli (color → koyusu) yuvarlatilmis rozet icinde beyaz cizilir
     //   (vektorel/SVG rozet gorunumu; ekstra paket YOK, Material ikonlar vektoreldir)
     // - Etiket notr koyu renkte (okunabilirlik); disabled durum mat gri + golgesiz = NET ayirt edilir
+    // 13 Ara 2026: [notr] = beyaz kart ustunde notr (slate) ikon, dolgu rozet YOK (anlam tasimayan islemler).
+    // Renkli dugmede ikon rengi rozet zemininin parlakligina gore secilir (ana renk cok acik olsa da okunur).
+    // Pasif durum (her iki turde): gri zemin, golgesiz, soluk ikon + soluk etiket -> NET ayirt edilir.
     final isDisabled = onTap == null;
+    final Color ikonRengi = isDisabled ? Colors.white : (notr ? color : _St.ustYazi(color));
     final Color koyu = Color.lerp(color, Colors.black, 0.22)!;
     return Container(
+      key: dizilimAnahtari == null ? null : ValueKey<String>(dizilimAnahtari), // 13 Ara 2026: kisisel dizilim anahtari
       decoration: BoxDecoration(
         borderRadius: BorderRadius.circular(12),
         boxShadow: isDisabled
@@ -6375,11 +6565,11 @@ class _AddItemModalState extends State<AddItemModal> {
           child: Container(
             width: double.infinity,
             constraints: const BoxConstraints(minHeight: 62),
-            padding: const EdgeInsets.symmetric(vertical: 8, horizontal: 4),
+            padding: const EdgeInsets.symmetric(vertical: _St.b8, horizontal: _St.b4),
             decoration: BoxDecoration(
               borderRadius: BorderRadius.circular(12),
               border: Border.all(
-                color: isDisabled ? const Color(0xFFE2E8F0) : color.withOpacity(0.30),
+                color: isDisabled ? const Color(0xFFE2E8F0) : (notr ? const Color(0xFFCBD5E1) : color.withOpacity(0.45)),
                 width: 1,
               ),
             ),
@@ -6391,16 +6581,16 @@ class _AddItemModalState extends State<AddItemModal> {
                   width: 30,
                   height: 30,
                   decoration: BoxDecoration(
-                    gradient: isDisabled
+                    gradient: isDisabled || notr
                         ? null
                         : LinearGradient(
                             begin: Alignment.topCenter,
                             end: Alignment.bottomCenter,
                             colors: [color, koyu],
                           ),
-                    color: isDisabled ? const Color(0xFFCBD5E1) : null,
-                    borderRadius: BorderRadius.circular(9),
-                    boxShadow: isDisabled
+                    color: isDisabled ? const Color(0xFFCBD5E1) : (notr ? const Color(0xFFE2E8F0) : null),
+                    borderRadius: BorderRadius.circular(_St.yaricap),
+                    boxShadow: isDisabled || notr
                         ? null
                         : [
                             BoxShadow(
@@ -6410,13 +6600,13 @@ class _AddItemModalState extends State<AddItemModal> {
                             ),
                           ],
                   ),
-                  child: Icon(icon, size: 17, color: Colors.white),
+                  child: Icon(icon, size: 18, color: ikonRengi),
                 ),
-                const SizedBox(height: 5),
+                const SizedBox(height: _St.b4),
                 Text(
                   label,
                   style: TextStyle(
-                    fontSize: 10.5,
+                    fontSize: _St.yaziXs,
                     fontWeight: FontWeight.w700,
                     height: 1.15,
                     letterSpacing: 0.1,
@@ -6581,14 +6771,14 @@ class _AddItemModalState extends State<AddItemModal> {
                 const SizedBox(height: 7),
                 Text(etiket,
                     textAlign: TextAlign.center, maxLines: 2, overflow: TextOverflow.ellipsis,
-                    style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.w700, height: 1.15,
+                    style: TextStyle(fontSize: _St.yaziXs, fontWeight: FontWeight.w700, height: 1.15,
                         color: aktifMi ? const Color(0xFF334155) : Colors.grey[500])),
                 if (altYazi != null)
                   Padding(
                     padding: const EdgeInsets.only(top: 2),
                     child: Text(altYazi,
                         textAlign: TextAlign.center, maxLines: 1, overflow: TextOverflow.ellipsis,
-                        style: TextStyle(fontSize: 10.5, color: Colors.grey[600])),
+                        style: TextStyle(fontSize: _St.yaziXs, color: Colors.grey[600])),
                   ),
               ],
             ),
@@ -6605,13 +6795,13 @@ class _AddItemModalState extends State<AddItemModal> {
           decoration: BoxDecoration(
             gradient: const LinearGradient(colors: [Color(0xFF059669), Color(0xFF047857)],
                 begin: Alignment.topLeft, end: Alignment.bottomRight),
-            borderRadius: BorderRadius.circular(8),
+            borderRadius: BorderRadius.circular(_St.yaricap),
           ),
           child: const Icon(Icons.payments_rounded, color: Colors.white, size: 15),
         ),
         const SizedBox(width: 8),
         const Text('Ödeme Seçenekleri',
-            style: TextStyle(fontSize: 14.5, fontWeight: FontWeight.bold)),
+            style: TextStyle(fontSize: _St.yaziS, fontWeight: FontWeight.bold)),
       ]),
       const SizedBox(height: 12),
       Flexible(
@@ -6699,7 +6889,7 @@ class _AddItemModalState extends State<AddItemModal> {
   /// dusulmus gosterilir + vurgulu "Kalan" satiri. Ikramli ile ikramsiz AYNI urun
   /// BIRLESTIRILMEZ (anahtara ikram bayragi eklendi) — rozet yanlis satira yapismasin.
   void _tumunuGorDialog(ThemeProvider theme) {
-    showDialog(
+    _posDialog(
       context: context,
       builder: (dialogCtx) => StatefulBuilder(builder: (ctx, setDialogState) {
         final aktif = _ticketItems.where((i) => i['status'] != 'cancelled').toList();
@@ -6752,7 +6942,7 @@ class _AddItemModalState extends State<AddItemModal> {
         final kalanTutar = _kalanTahsil;
 
         return Dialog(
-        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(_St.yaricap)),
         child: Container(
           // 2 Agu 2026 (Mustafa): "odeme secenekleri butonunu tumunu gor pop'una SAGINA ekle".
           // Ayri buton YOK; tek pop-up iki sutun: SOL birlesik urun listesi, SAG odeme.
@@ -6774,12 +6964,12 @@ class _AddItemModalState extends State<AddItemModal> {
               ),
               const SizedBox(width: 10),
               const Expanded(child: Text('Masadaki Ürünler',
-                  style: TextStyle(fontSize: 17, fontWeight: FontWeight.bold))),
+                  style: TextStyle(fontSize: _St.yaziM, fontWeight: FontWeight.bold))),
               IconButton(icon: const Icon(Icons.close_rounded), onPressed: () => Navigator.pop(ctx)),
             ]),
             const SizedBox(height: 4),
             Text('$toplamAdet ürün · ${liste.length} çeşit',
-                style: TextStyle(fontSize: 12, color: Colors.grey[600])),
+                style: TextStyle(fontSize: _St.yaziXs, color: Colors.grey[600])),
             const Divider(height: 18),
             Flexible(
               child: liste.isEmpty
@@ -6804,13 +6994,13 @@ class _AddItemModalState extends State<AddItemModal> {
                                 color: ikramMi
                                     ? const Color(0xFFEA580C).withOpacity(0.12)
                                     : theme.primaryColor.withOpacity(0.12),
-                                borderRadius: BorderRadius.circular(8),
+                                borderRadius: BorderRadius.circular(_St.yaricap),
                               ),
                               child: Text('${g['adet']}x',
                                   textAlign: TextAlign.center,
                                   style: TextStyle(
                                       color: ikramMi ? const Color(0xFFEA580C) : theme.primaryColor,
-                                      fontWeight: FontWeight.bold, fontSize: 14)),
+                                      fontWeight: FontWeight.bold, fontSize: _St.yaziS)),
                             ),
                             const SizedBox(width: 11),
                             Expanded(
@@ -6818,7 +7008,7 @@ class _AddItemModalState extends State<AddItemModal> {
                                 Row(children: [
                                   Flexible(
                                     child: Text(g['ad'] as String,
-                                        style: const TextStyle(fontSize: 14.5, fontWeight: FontWeight.w600)),
+                                        style: const TextStyle(fontSize: _St.yaziS, fontWeight: FontWeight.w600)),
                                   ),
                                   if (ikramMi) ...[
                                     const SizedBox(width: 6),
@@ -6829,7 +7019,7 @@ class _AddItemModalState extends State<AddItemModal> {
                                         borderRadius: BorderRadius.circular(4),
                                       ),
                                       child: Text(g['zayi'] == true ? 'ZAYİ' : 'İKRAM',
-                                          style: const TextStyle(color: Colors.white, fontSize: 9.5,
+                                          style: const TextStyle(color: Colors.white, fontSize: _St.yaziXs,
                                               fontWeight: FontWeight.bold)),
                                     ),
                                   ],
@@ -6838,13 +7028,13 @@ class _AddItemModalState extends State<AddItemModal> {
                                   Padding(
                                     padding: const EdgeInsets.only(top: 2),
                                     child: Text(not,
-                                        style: TextStyle(fontSize: 11.5, color: Colors.grey[600])),
+                                        style: TextStyle(fontSize: _St.yaziXs, color: Colors.grey[600])),
                                   ),
                               ]),
                             ),
                             const SizedBox(width: 8),
                             Text('₺${(g['tutar'] as double).toStringAsFixed(2)}',
-                                style: TextStyle(fontSize: 13.5, fontWeight: FontWeight.w600,
+                                style: TextStyle(fontSize: _St.yaziS, fontWeight: FontWeight.w600,
                                     color: ikramMi ? Colors.grey[500] : Colors.grey[800],
                                     decoration: ikramMi ? TextDecoration.lineThrough : null,
                                     decorationColor: Colors.grey[600])),
@@ -6859,16 +7049,16 @@ class _AddItemModalState extends State<AddItemModal> {
               Padding(
                 padding: const EdgeInsets.only(bottom: 4),
                 child: Row(mainAxisAlignment: MainAxisAlignment.spaceBetween, children: [
-                  const Text('İkram', style: TextStyle(fontSize: 12, color: Color(0xFFEA580C))),
+                  const Text('İkram', style: TextStyle(fontSize: _St.yaziXs, color: Color(0xFFEA580C))),
                   Text('-₺${ikramTutari.toStringAsFixed(2)}',
-                      style: const TextStyle(fontSize: 12, fontWeight: FontWeight.bold,
+                      style: const TextStyle(fontSize: _St.yaziXs, fontWeight: FontWeight.bold,
                           color: Color(0xFFEA580C))),
                 ]),
               ),
             Row(mainAxisAlignment: MainAxisAlignment.spaceBetween, children: [
-              const Text('TOPLAM', style: TextStyle(fontSize: 14, fontWeight: FontWeight.bold)),
+              const Text('TOPLAM', style: TextStyle(fontSize: _St.yaziS, fontWeight: FontWeight.bold)),
               Text('₺${toplamTutar.toStringAsFixed(2)}',
-                  style: TextStyle(fontSize: 17, fontWeight: FontWeight.bold, color: theme.primaryColor)),
+                  style: TextStyle(fontSize: _St.yaziM, fontWeight: FontWeight.bold, color: theme.primaryColor)),
             ]),
             // Vurgulu KALAN satiri (Mustafa: gorsel kolaylik — tahsil edilecek miktar)
             Container(
@@ -6876,14 +7066,14 @@ class _AddItemModalState extends State<AddItemModal> {
               padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 7),
               decoration: BoxDecoration(
                 color: const Color(0xFF059669).withOpacity(0.10),
-                borderRadius: BorderRadius.circular(8),
+                borderRadius: BorderRadius.circular(_St.yaricap),
                 border: Border.all(color: const Color(0xFF059669).withOpacity(0.35)),
               ),
               child: Row(mainAxisAlignment: MainAxisAlignment.spaceBetween, children: [
                 const Text('Kalan',
-                    style: TextStyle(fontSize: 13, fontWeight: FontWeight.bold, color: Color(0xFF047857))),
+                    style: TextStyle(fontSize: _St.yaziS, fontWeight: FontWeight.bold, color: Color(0xFF047857))),
                 Text('₺${kalanTutar.toStringAsFixed(2)}',
-                    style: const TextStyle(fontSize: 16, fontWeight: FontWeight.bold,
+                    style: const TextStyle(fontSize: _St.yaziM, fontWeight: FontWeight.bold,
                         color: Color(0xFF047857))),
               ]),
             ),
@@ -6962,7 +7152,7 @@ class _AddItemModalState extends State<AddItemModal> {
           // COK URUN SIGMASI". Olculu kucultme: dikey bosluk 16->9, adet rozeti 40->34,
           // yazi 18->16.5. Satir ~105px -> ~80px (%25 daha fazla kalem). Dokunma alani
           // hala ~80px (44px esiginin cok ustunde) — dokunmatik kasada kayip yok.
-          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 9),
+          padding: const EdgeInsets.symmetric(horizontal: _St.b12, vertical: _St.b8),
           decoration: BoxDecoration(
             border: Border(
               bottom: BorderSide(color: Colors.grey[200]!),
@@ -6973,15 +7163,15 @@ class _AddItemModalState extends State<AddItemModal> {
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
             Container(
-              width: 34,
-              height: 34,
+              width: 36, // 34 -> 36: dikey bosluk 9 -> 8 olurken satir yuksekligi (dokunma alani) AYNI kalsin
+              height: 36,
               decoration: BoxDecoration(
                 color: isPaid ? Colors.green : theme.primaryColor,
-                borderRadius: BorderRadius.circular(8),
+                borderRadius: BorderRadius.circular(_St.yaricap),
               ),
-              child: Center(child: Text('$quantity', style: const TextStyle(color: Colors.white, fontWeight: FontWeight.bold, fontSize: 16))),
+              child: Center(child: Text('$quantity', style: TextStyle(color: isPaid ? Colors.white : _St.ustYazi(theme.primaryColor), fontWeight: FontWeight.bold, fontSize: _St.yaziM))),
             ),
-            const SizedBox(width: 10),
+            const SizedBox(width: _St.b12),
             Expanded(
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
@@ -6992,21 +7182,21 @@ class _AddItemModalState extends State<AddItemModal> {
                       padding: const EdgeInsets.only(bottom: 3),
                       child: Row(children: [
                         Icon(Icons.card_giftcard_rounded, size: 14, color: Colors.green[700]),
-                        const SizedBox(width: 4),
+                        const SizedBox(width: _St.b4),
                         Expanded(
                           child: Text(
                             _grupBilgi['ad']?.toString() ?? '',
                             maxLines: 1,
                             overflow: TextOverflow.ellipsis,
                             style: TextStyle(
-                              fontSize: 15,
+                              fontSize: _St.yaziM,
                               fontWeight: FontWeight.bold,
                               color: Colors.green[800],
                             ),
                           ),
                         ),
                         Text('${_grupBilgi['adet']} secim',
-                            style: TextStyle(fontSize: 11, color: Colors.grey[600])),
+                            style: TextStyle(fontSize: _St.yaziXs, color: Colors.grey[600])),
                       ]),
                     ),
                   Text(
@@ -7018,7 +7208,7 @@ class _AddItemModalState extends State<AddItemModal> {
                     maxLines: 2,
                     overflow: TextOverflow.ellipsis,
                     style: TextStyle(
-                      fontSize: _grupBilgi['grupluMu'] == true ? 14.5 : 16.5,
+                      fontSize: _grupBilgi['grupluMu'] == true ? _St.yaziS : _St.yaziM,
                       fontWeight: _grupBilgi['grupluMu'] == true
                           ? FontWeight.w500
                           : FontWeight.w600,
@@ -7032,13 +7222,13 @@ class _AddItemModalState extends State<AddItemModal> {
                       padding: const EdgeInsets.only(top: 2),
                       child: Row(mainAxisSize: MainAxisSize.min, children: [
                         Container(
-                          padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+                          padding: const EdgeInsets.symmetric(horizontal: _St.b8, vertical: 2),
                           decoration: BoxDecoration(
                             color: const Color(0xFF7C3AED).withOpacity(0.12),
                             borderRadius: BorderRadius.circular(4),
                           ),
                           child: Text('Bölünmüş · parça ${KalemBolme.parcaEtiketi(item)}',
-                              style: const TextStyle(fontSize: 11, fontWeight: FontWeight.bold, color: Color(0xFF6D28D9))),
+                              style: const TextStyle(fontSize: _St.yaziXs, fontWeight: FontWeight.bold, color: Color(0xFF6D28D9))),
                         ),
                       ]),
                     ),
@@ -7052,7 +7242,7 @@ class _AddItemModalState extends State<AddItemModal> {
                   if (gorunenNot.isNotEmpty)
                     Padding(
                       padding: const EdgeInsets.only(top: 1),
-                      child: Text(gorunenNot, style: TextStyle(fontSize: 12.5, color: Colors.grey[600], fontStyle: FontStyle.italic)),
+                      child: Text(gorunenNot, style: TextStyle(fontSize: _St.yaziXs, color: Colors.grey[600], fontStyle: FontStyle.italic)),
                     ),
                   // 31 Tem 2026 — POS VARYANT COKLU SECIM: secimler urun adinin ALTINDA
                   // satir satir (web deseni). Urun adi TEMIZ kalir. extras yoksa (combo'suz,
@@ -7071,14 +7261,14 @@ class _AddItemModalState extends State<AddItemModal> {
                             addedBy.isNotEmpty ? addedBy : 'Bilinmiyor',
                             maxLines: 1,
                             overflow: TextOverflow.ellipsis,
-                            style: TextStyle(fontSize: 11, color: Colors.grey[700], fontWeight: FontWeight.w600),
+                            style: TextStyle(fontSize: _St.yaziXs, color: Colors.grey[700], fontWeight: FontWeight.w600),
                           ),
                         ),
                         if (addedTime.isNotEmpty) ...[
-                          const SizedBox(width: 6),
+                          const SizedBox(width: _St.b8),
                           Icon(Icons.access_time, size: 12, color: Colors.grey[500]),
                           const SizedBox(width: 3),
-                          Text(addedTime, style: TextStyle(fontSize: 11, color: Colors.grey[700])),
+                          Text(addedTime, style: TextStyle(fontSize: _St.yaziXs, color: Colors.grey[700])),
                         ],
                       ]),
                     ),
@@ -7086,19 +7276,19 @@ class _AddItemModalState extends State<AddItemModal> {
                   // ile karismasin diye TURUNCU (0xFFEA580C). Sebep varsa kucuk punto ile yaninda.
                   if (isIkram)
                     Padding(
-                      padding: const EdgeInsets.only(top: 4),
+                      padding: const EdgeInsets.only(top: _St.b4),
                       child: Row(children: [
                         ZayiKurallari.kalemZayiMi(item)
                             ? _rozet('ZAYİ', const Color(0xFFB91C1C), ikon: Icons.delete_sweep_rounded)
                             : _rozet('İKRAM', const Color(0xFFEA580C), ikon: Icons.card_giftcard_rounded),
                         if (ikramReason.isNotEmpty) ...[
-                          const SizedBox(width: 5),
+                          const SizedBox(width: _St.b4),
                           Flexible(
                             child: Text(
                               ikramReason,
                               maxLines: 1,
                               overflow: TextOverflow.ellipsis,
-                              style: TextStyle(fontSize: 10.5, color: Colors.orange[800], fontStyle: FontStyle.italic),
+                              style: TextStyle(fontSize: _St.yaziXs, color: Colors.orange[800], fontStyle: FontStyle.italic),
                             ),
                           ),
                         ],
@@ -7106,7 +7296,7 @@ class _AddItemModalState extends State<AddItemModal> {
                     ),
                   if (isPaid)
                     Padding(
-                      padding: const EdgeInsets.only(top: 4),
+                      padding: const EdgeInsets.only(top: _St.b4),
                       child: Row(mainAxisSize: MainAxisSize.min, children: [
                         _rozet(payMethod == 'CASH' ? 'NAKİT' : 'KART', payMethod == 'CASH' ? const Color(0xFF16A34A) : const Color(0xFF2563EB)),
                       ]),
@@ -7114,7 +7304,7 @@ class _AddItemModalState extends State<AddItemModal> {
                 ],
               ),
             ),
-            const SizedBox(width: 8),
+            const SizedBox(width: _St.b8),
             // 19 May 2026: Mutfaga yazdirildi mi badge'i — Omer Bey istegi
             Column(
               crossAxisAlignment: CrossAxisAlignment.end,
@@ -7122,7 +7312,7 @@ class _AddItemModalState extends State<AddItemModal> {
                 Text(
                   '${total.toStringAsFixed(2)}',
                   style: TextStyle(
-                    fontSize: 16.5,
+                    fontSize: _St.yaziM,
                     fontWeight: FontWeight.bold,
                     // 3 Agu 2026 IKRAM: tutar ustu cizili + soluk — "parasi alinmayacak"
                     // bir bakista anlasilir. Hesap zaten getter'larda dusuluyor (gorsel).
@@ -7206,7 +7396,7 @@ class _AddItemModalState extends State<AddItemModal> {
                           // (Detay mutfaga-gitmis kontrolu _cancelSelectedItem icinde)
                           if (!_hasPermission('cancel_item') && !_hasPermission('cancel_item_unprinted')) {
                             print('[AddItemModal] cancel yetkisi YOK');
-                            await showDialog(
+                            await _posDialog(
                               context: context,
                               builder: (ctx) => AlertDialog(
                                 title: const Text('Yetki Hatası'),
@@ -7727,7 +7917,7 @@ class _PartialPaymentDialogState extends State<_PartialPaymentDialog> {
     final itemId = KalemBolme.tamSayi(item['id']);
     if (itemId == null) return;
     final satirTutari = _safeDouble(item['unit_price']) * _safeDouble(item['quantity'], 1);
-    final secim = await showDialog<Map<String, dynamic>>(
+    final secim = await _posDialog<Map<String, dynamic>>(
       context: context,
       barrierDismissible: false,
       builder: (_) => _BolDialog(
@@ -7803,9 +7993,7 @@ class _PartialPaymentDialogState extends State<_PartialPaymentDialog> {
 
   void _showInfo(String msg) {
     if (!mounted) return;
-    ScaffoldMessenger.of(context).showSnackBar(
-      SnackBar(content: Text(msg), backgroundColor: const Color(0xFF059669)),
-    );
+    _posBildirimGoster(context, msg, const Color(0xFF059669));
   }
 
   Future<void> _closeAll(String paymentMethod) async {
@@ -7829,18 +8017,18 @@ class _PartialPaymentDialogState extends State<_PartialPaymentDialog> {
     }
 
     final label = paymentMethod == 'cash' ? 'Nakit' : 'Kredi Kartı';
-    final confirmed = await showDialog<bool>(
+    final confirmed = await _posDialog<bool>(
       context: context,
       barrierDismissible: false,
       builder: (ctx) => AlertDialog(
-        title: const Text('Adisyon Kapat', style: TextStyle(fontSize: 22)),
+        title: const Text('Adisyon Kapat', style: TextStyle(fontSize: _St.yaziL)),
         // 1 Ara 2026: indirim SON odemede duser -> onay metni tahsil edilecek tutari gosterir (yalniz gosterim)
-        content: Text('${unpaidIds.length} ürün ${() { final k = unpaidTotal - widget.kapanisIndirimi; return k < 0.005 ? 0.0 : k; }().toStringAsFixed(2)} TL $label ile ödenecek ve adisyon kapatılacak.${widget.kapanisIndirimi > 0 ? '\n(Ürünler ${unpaidTotal.toStringAsFixed(2)} TL, indirim -${widget.kapanisIndirimi.toStringAsFixed(2)} TL)' : ''}\n\nDevam edilsin mi?', style: const TextStyle(fontSize: 16)),
+        content: Text('${unpaidIds.length} ürün ${() { final k = unpaidTotal - widget.kapanisIndirimi; return k < 0.005 ? 0.0 : k; }().toStringAsFixed(2)} TL $label ile ödenecek ve adisyon kapatılacak.${widget.kapanisIndirimi > 0 ? '\n(Ürünler ${unpaidTotal.toStringAsFixed(2)} TL, indirim -${widget.kapanisIndirimi.toStringAsFixed(2)} TL)' : ''}\n\nDevam edilsin mi?', style: const TextStyle(fontSize: _St.yaziM)),
         actionsAlignment: MainAxisAlignment.spaceEvenly,
         actionsPadding: const EdgeInsets.fromLTRB(16, 0, 16, 16),
         actions: [
-          SizedBox(width: 150, height: 56, child: ElevatedButton(onPressed: () => Navigator.pop(ctx, false), style: ElevatedButton.styleFrom(backgroundColor: Colors.grey[300], foregroundColor: Colors.black87), child: const Text('İptal', style: TextStyle(fontSize: 18)))),
-          SizedBox(width: 200, height: 56, child: ElevatedButton(onPressed: () => Navigator.pop(ctx, true), style: ElevatedButton.styleFrom(backgroundColor: paymentMethod == 'cash' ? Colors.green : Colors.blue, foregroundColor: Colors.white), child: const Text('Öde ve Kapat', style: TextStyle(fontSize: 18, fontWeight: FontWeight.bold)))),
+          SizedBox(width: 150, height: 56, child: ElevatedButton(onPressed: () => Navigator.pop(ctx, false), style: ElevatedButton.styleFrom(backgroundColor: Colors.white, foregroundColor: _St.notr, side: const BorderSide(color: Color(0xFFCBD5E1))), child: const Text('İptal', style: TextStyle(fontSize: _St.yaziL)))),
+          SizedBox(width: 200, height: 56, child: ElevatedButton(onPressed: () => Navigator.pop(ctx, true), style: ElevatedButton.styleFrom(backgroundColor: paymentMethod == 'cash' ? _St.nakit : _St.kart, foregroundColor: Colors.white), child: const Text('Öde ve Kapat', style: TextStyle(fontSize: _St.yaziL, fontWeight: FontWeight.bold)))),
         ],
       ),
     );
@@ -7880,9 +8068,7 @@ class _PartialPaymentDialogState extends State<_PartialPaymentDialog> {
 
   void _showError(String msg) {
     if (!mounted) return;
-    ScaffoldMessenger.of(context).showSnackBar(
-      SnackBar(content: Text(msg), backgroundColor: Colors.red),
-    );
+    _posBildirimGoster(context, msg, Colors.red);
   }
 
   @override
@@ -7911,7 +8097,7 @@ class _PartialPaymentDialogState extends State<_PartialPaymentDialog> {
           height: MediaQuery.of(context).size.height * 0.75,
           decoration: BoxDecoration(
             color: Colors.white,
-            borderRadius: BorderRadius.circular(16),
+            borderRadius: BorderRadius.circular(_St.yaricap),
             boxShadow: [
               BoxShadow(
                 color: Colors.black.withOpacity(0.18),
@@ -7924,60 +8110,51 @@ class _PartialPaymentDialogState extends State<_PartialPaymentDialog> {
           child: Column(
             children: [
               // Header
-              Container(
-                padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 14),
-                decoration: BoxDecoration(
-                  color: const Color(0xFF7C3AED),
-                  borderRadius: const BorderRadius.only(
-                    topLeft: Radius.circular(16),
-                    topRight: Radius.circular(16),
-                  ),
-                ),
-                child: Row(
-                  children: [
-                    const Icon(Icons.splitscreen, color: Colors.white, size: 22),
-                    const SizedBox(width: 10),
-                    const Text('Parçalı Ödeme', style: TextStyle(color: Colors.white, fontSize: 18, fontWeight: FontWeight.bold)),
-                    const Spacer(),
-                    // Tümünü Seç / Seçimi Kaldır
-                    // 22 May 2026: Dokunmatik POS — InkWell + min 44
-                    Material(
-                      color: Colors.white.withOpacity(0.2),
-                      borderRadius: BorderRadius.circular(8),
+              // 13 Ara 2026 GORSEL: ortak pencere dili — isletme ana rengi zemin, yazi parlakliga gore,
+              // 52 px dokunma hedefleri. "Tumunu Sec / Secimi Kaldir" ve kapat AYNI islevlerle duruyor.
+              Builder(builder: (ctx) {
+                final zemin = theme.primaryColor;
+                final yazi = _St.ustYazi(zemin);
+                Widget basDugme({required Widget child, required VoidCallback onTap, double? genislik}) => Material(
+                      color: yazi.withOpacity(0.14),
+                      borderRadius: BorderRadius.circular(_St.yaricap),
                       child: InkWell(
+                        onTap: onTap,
+                        borderRadius: BorderRadius.circular(_St.yaricap),
+                        splashColor: yazi.withOpacity(0.25),
+                        child: Container(
+                          constraints: BoxConstraints(minHeight: 52, minWidth: genislik ?? 52),
+                          padding: const EdgeInsets.symmetric(horizontal: _St.b16),
+                          child: Center(widthFactor: 1, child: child),
+                        ),
+                      ),
+                    );
+                return Container(
+                  padding: const EdgeInsets.fromLTRB(_St.b16, _St.b8, _St.b8, _St.b8),
+                  color: zemin,
+                  child: Row(
+                    children: [
+                      Icon(Icons.splitscreen, color: yazi, size: 24),
+                      const SizedBox(width: _St.b12),
+                      Text('Parçalı Ödeme', style: TextStyle(color: yazi, fontSize: _St.yaziL, fontWeight: FontWeight.w800)),
+                      const Spacer(),
+                      // Tümünü Seç / Seçimi Kaldır
+                      basDugme(
                         onTap: () => _selectedIds.length == unpaidItems.length ? _clearSelection() : _selectAll(),
-                        borderRadius: BorderRadius.circular(8),
-                        splashColor: Colors.white.withOpacity(0.3),
-                        child: Container(
-                          constraints: const BoxConstraints(minHeight: 44),
-                          padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
-                          child: Center(
-                            child: Text(
-                              _selectedIds.length == unpaidItems.length ? 'Seçimi Kaldır' : 'Tümünü Seç',
-                              style: const TextStyle(color: Colors.white, fontSize: 13, fontWeight: FontWeight.w600),
-                            ),
-                          ),
+                        child: Text(
+                          _selectedIds.length == unpaidItems.length ? 'Seçimi Kaldır' : 'Tümünü Seç',
+                          style: TextStyle(color: yazi, fontSize: _St.yaziM, fontWeight: FontWeight.w700),
                         ),
                       ),
-                    ),
-                    const SizedBox(width: 8),
-                    Material(
-                      color: Colors.white.withOpacity(0.2),
-                      borderRadius: BorderRadius.circular(8),
-                      child: InkWell(
+                      const SizedBox(width: _St.b8),
+                      basDugme(
                         onTap: () => widget.onClose(),
-                        borderRadius: BorderRadius.circular(8),
-                        splashColor: Colors.white.withOpacity(0.3),
-                        child: Container(
-                          constraints: const BoxConstraints(minHeight: 44, minWidth: 44),
-                          padding: const EdgeInsets.all(10),
-                          child: const Icon(Icons.close, color: Colors.white, size: 22),
-                        ),
+                        child: Icon(Icons.close, color: yazi, size: 28),
                       ),
-                    ),
-                  ],
-                ),
-              ),
+                    ],
+                  ),
+                );
+              }),
 
               // Ürün listesi
               Expanded(
@@ -7987,12 +8164,12 @@ class _PartialPaymentDialogState extends State<_PartialPaymentDialog> {
                     Expanded(
                       flex: 3,
                       child: ListView(
-                        padding: const EdgeInsets.all(12),
+                        padding: const EdgeInsets.all(_St.b12),
                         children: [
                           if (unpaidItems.isNotEmpty) ...[
                             Padding(
                               padding: const EdgeInsets.only(bottom: 8),
-                              child: Text('Ödenmemiş Ürünler', style: TextStyle(fontWeight: FontWeight.bold, color: Colors.grey[700])),
+                              child: Text('Ödenmemiş Ürünler', style: TextStyle(fontSize: _St.yaziS, fontWeight: FontWeight.w800, letterSpacing: 0.3, color: Colors.grey[700])),
                             ),
                             ...unpaidItems.map((item) => _buildPaymentItem(item, theme, false)),
                           ],
@@ -8002,7 +8179,7 @@ class _PartialPaymentDialogState extends State<_PartialPaymentDialog> {
                             Padding(
                               padding: const EdgeInsets.only(bottom: 8),
                               child: Text('İkram Ürünler (tahsil edilmez)',
-                                  style: TextStyle(fontWeight: FontWeight.bold, color: Colors.orange[800])),
+                                  style: TextStyle(fontSize: _St.yaziS, fontWeight: FontWeight.w800, letterSpacing: 0.3, color: Colors.orange[800])),
                             ),
                             ...ikramItems.map((item) => _buildPaymentItem(item, theme, false)),
                           ],
@@ -8010,7 +8187,7 @@ class _PartialPaymentDialogState extends State<_PartialPaymentDialog> {
                             const SizedBox(height: 16),
                             Padding(
                               padding: const EdgeInsets.only(bottom: 8),
-                              child: Text('Ödenen Ürünler', style: TextStyle(fontWeight: FontWeight.bold, color: Colors.green[700])),
+                              child: Text('Ödenen Ürünler', style: TextStyle(fontSize: _St.yaziS, fontWeight: FontWeight.w800, letterSpacing: 0.3, color: Colors.green[700])),
                             ),
                             ...paidItems.map((item) => _buildPaymentItem(item, theme, true)),
                           ],
@@ -8019,34 +8196,41 @@ class _PartialPaymentDialogState extends State<_PartialPaymentDialog> {
                     ),
 
                     // Sağ: Özet + butonlar
+                    // 13 Ara 2026 GORSEL: tutarlar tek OZET BLOGUNDA (saga hizali, esit genislikli rakam);
+                    // Nakit / Kart tam genislikte buyuk dugmeler. Gosterilen degerler ve dugme kosullari AYNI
+                    // (_selectedIds, _selectedTotal, _sonOdemeIndirimi, _kalanGosterim, _isProcessing).
+                    // Ozet blogu bir Column'dur: ileride toplamin altina yeni satir/dugme eklemek kolaydir.
                     Container(
-                      width: 220,
+                      width: 280,
                       decoration: BoxDecoration(
-                        color: Colors.grey[50],
+                        color: Colors.white,
                         border: Border(left: BorderSide(color: Colors.grey[200]!)),
                       ),
                       child: Column(
                         children: [
                           // Seçili ürünler özeti
                           Expanded(
-                            child: Padding(
-                              padding: const EdgeInsets.all(16),
-                              child: Column(
-                                crossAxisAlignment: CrossAxisAlignment.start,
+                            child: SingleChildScrollView(
+                              padding: const EdgeInsets.all(_St.b12),
+                              child: _PosOzetBlogu(
                                 children: [
-                                  Text('Seçili: ${_selectedIds.length} ürün', style: TextStyle(color: Colors.grey[600], fontSize: 13)),
-                                  const SizedBox(height: 8),
-                                  Text(
-                                    '${(_selectedTotal - _sonOdemeIndirimi).toStringAsFixed(2)} TL',
-                                    style: TextStyle(fontSize: 28, fontWeight: FontWeight.bold, color: theme.primaryColor),
+                                  Text('Seçili: ${_selectedIds.length} ürün', style: TextStyle(color: Colors.grey[700], fontSize: _St.yaziS, fontWeight: FontWeight.w600)),
+                                  const SizedBox(height: _St.b4),
+                                  FittedBox(
+                                    fit: BoxFit.scaleDown,
+                                    alignment: Alignment.centerRight,
+                                    child: Text(
+                                      '${(_selectedTotal - _sonOdemeIndirimi).toStringAsFixed(2)} TL',
+                                      style: TextStyle(fontSize: _St.yaziToplam, fontWeight: FontWeight.w900, color: _St.beyazUstunde(theme.primaryColor), fontFeatures: _kTabular),
+                                    ),
                                   ),
                                   if (_sonOdemeIndirimi > 0) ...[
-                                    const SizedBox(height: 4),
-                                    Text('Ürünler: ${_selectedTotal.toStringAsFixed(2)} TL', style: TextStyle(color: Colors.grey[600], fontSize: 12)),
-                                    Text('İndirim: -${_sonOdemeIndirimi.toStringAsFixed(2)} TL', style: TextStyle(color: Colors.red[700], fontSize: 12, fontWeight: FontWeight.w600)),
+                                    const SizedBox(height: _St.b4),
+                                    _PosOzetSatiri('Ürünler', '${_selectedTotal.toStringAsFixed(2)} TL', renk: Colors.grey[700]),
+                                    _PosOzetSatiri('İndirim', '-${_sonOdemeIndirimi.toStringAsFixed(2)} TL', renk: Colors.red[700]),
                                   ],
-                                  const Divider(),
-                                  Text('Kalan: ${_kalanGosterim.toStringAsFixed(2)} TL', style: TextStyle(color: Colors.grey[600], fontSize: 13)),
+                                  const Divider(height: _St.b16),
+                                  _PosOzetSatiri('Kalan', '${_kalanGosterim.toStringAsFixed(2)} TL', renk: Colors.grey[800]),
                                 ],
                               ),
                             ),
@@ -8054,30 +8238,23 @@ class _PartialPaymentDialogState extends State<_PartialPaymentDialog> {
 
                           // Ödeme butonları
                           Container(
-                            padding: const EdgeInsets.all(12),
+                            padding: const EdgeInsets.all(_St.b12),
                             child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.stretch,
                               children: [
                                 // Seçilenleri öde
-                                Row(
-                                  children: [
-                                    Expanded(
-                                      child: _buildPayBtn(
-                                        icon: Icons.payments,
-                                        label: 'Nakit',
-                                        color: theme.primaryColor,
-                                        onTap: _selectedIds.isNotEmpty && !_isProcessing ? () => _paySelected('cash') : null,
-                                      ),
-                                    ),
-                                    const SizedBox(width: 6),
-                                    Expanded(
-                                      child: _buildPayBtn(
-                                        icon: Icons.credit_card,
-                                        label: 'Kart',
-                                        color: const Color(0xFF3B82F6),
-                                        onTap: _selectedIds.isNotEmpty && !_isProcessing ? () => _paySelected('card') : null,
-                                      ),
-                                    ),
-                                  ],
+                                _buildPayBtn(
+                                  icon: Icons.payments,
+                                  label: 'Nakit',
+                                  color: _St.nakit,
+                                  onTap: _selectedIds.isNotEmpty && !_isProcessing ? () => _paySelected('cash') : null,
+                                ),
+                                const SizedBox(height: _St.b8),
+                                _buildPayBtn(
+                                  icon: Icons.credit_card,
+                                  label: 'Kart',
+                                  color: _St.kart,
+                                  onTap: _selectedIds.isNotEmpty && !_isProcessing ? () => _paySelected('card') : null,
                                 ),
                               ],
                             ),
@@ -8091,7 +8268,7 @@ class _PartialPaymentDialogState extends State<_PartialPaymentDialog> {
 
               // Loading bar
               if (_isProcessing)
-                LinearProgressIndicator(color: const Color(0xFF7C3AED)),
+                LinearProgressIndicator(color: _St.beyazUstunde(theme.primaryColor)),
             ],
           ),
         ),
@@ -8117,9 +8294,14 @@ class _PartialPaymentDialogState extends State<_PartialPaymentDialog> {
     //   İkram → turuncu (kilitli)
     //   Seçili (ödenmemiş) → mor (purple seçim rengi)
     //   Ödenmemiş (seçilmemiş) → kırmızı/uyarı
-    final unpaidBg = const Color(0xFFFEE2E2);  // red-100
-    final unpaidBorder = const Color(0xFFEF4444);  // red-500
-    final unpaidText = const Color(0xFFB91C1C);  // red-700
+    // 13 Ara 2026 GORSEL: odenmemis satir artik kirmizi DEGIL (liste kirmiziya boyaniyordu):
+    //   Odenmemis (secilmemis) -> beyaz kart, notr cerceve
+    //   Secili                 -> isletme ana rengi vurgu (kalin cerceve + dolu onay kutusu)
+    //   Odenmis                -> yesil, soluk (kilitli)   |   Ikram -> turuncu (kilitli)
+    final vurgu = _St.beyazUstunde(theme.primaryColor);
+    final unpaidBg = Colors.white;
+    final unpaidBorder = const Color(0xFFCBD5E1); // slate-300
+    final unpaidText = _St.metin;
 
     final Color bgColor;
     final Color borderColor;
@@ -8136,15 +8318,15 @@ class _PartialPaymentDialogState extends State<_PartialPaymentDialog> {
       textColor = const Color(0xFF9A3412);          // orange-800
       qtyBg = const Color(0xFFEA580C);              // orange-600
     } else if (isSelected) {
-      bgColor = const Color(0xFF7C3AED).withOpacity(0.10);
-      borderColor = const Color(0xFF7C3AED);
-      textColor = const Color(0xFF1F2937);
-      qtyBg = const Color(0xFF7C3AED);
+      bgColor = Color.alphaBlend(vurgu.withOpacity(0.08), Colors.white);
+      borderColor = vurgu;
+      textColor = _St.metin;
+      qtyBg = vurgu;
     } else {
       bgColor = unpaidBg;
       borderColor = unpaidBorder;
       textColor = unpaidText;
-      qtyBg = unpaidBorder;
+      qtyBg = _St.notr;
     }
 
     return Material(
@@ -8152,13 +8334,14 @@ class _PartialPaymentDialogState extends State<_PartialPaymentDialog> {
       child: InkWell(
         // 3 Agu 2026 IKRAM: kilitli — tiklanamaz (odenmis gibi)
         onTap: (isPaid || isIkram) ? null : () { if (itemId != null) _toggleItem(itemId); },
-        borderRadius: BorderRadius.circular(10),
+        borderRadius: BorderRadius.circular(_St.yaricap),
         child: Container(
-          margin: const EdgeInsets.only(bottom: 6),
-          padding: const EdgeInsets.all(12),
+          margin: const EdgeInsets.only(bottom: _St.b8),
+          padding: const EdgeInsets.symmetric(horizontal: _St.b12, vertical: _St.b8),
+          constraints: const BoxConstraints(minHeight: 60), // dokunmatik: buyuk satir
           decoration: BoxDecoration(
             color: bgColor,
-            borderRadius: BorderRadius.circular(10),
+            borderRadius: BorderRadius.circular(_St.yaricap),
             border: Border.all(
               color: borderColor,
               width: isSelected ? 2 : 1,
@@ -8169,23 +8352,23 @@ class _PartialPaymentDialogState extends State<_PartialPaymentDialog> {
               // Checkbox (ikram kaleminde checkbox YOK — secilemez)
               if (!isPaid && !isIkram)
                 Container(
-                  width: 24, height: 24,
-                  margin: const EdgeInsets.only(right: 10),
+                  width: 28, height: 28,
+                  margin: const EdgeInsets.only(right: _St.b12),
                   decoration: BoxDecoration(
-                    color: isSelected ? const Color(0xFF7C3AED) : Colors.white,
-                    borderRadius: BorderRadius.circular(6),
-                    border: Border.all(color: isSelected ? const Color(0xFF7C3AED) : unpaidBorder, width: 2),
+                    color: isSelected ? vurgu : Colors.white,
+                    borderRadius: BorderRadius.circular(_St.yaricap),
+                    border: Border.all(color: isSelected ? vurgu : const Color(0xFF94A3B8), width: 2),
                   ),
-                  child: isSelected ? const Icon(Icons.check, color: Colors.white, size: 16) : null,
+                  child: isSelected ? Icon(Icons.check, color: _St.ustYazi(vurgu), size: 20) : null,
                 ),
               // Miktar
               Container(
-                width: 28, height: 28,
+                width: 32, height: 32,
                 decoration: BoxDecoration(
                   color: qtyBg,
-                  borderRadius: BorderRadius.circular(6),
+                  borderRadius: BorderRadius.circular(_St.yaricap),
                 ),
-                child: Center(child: Text('$qty', style: const TextStyle(color: Colors.white, fontWeight: FontWeight.bold, fontSize: 12))),
+                child: Center(child: Text('$qty', style: TextStyle(color: _St.ustYazi(qtyBg), fontWeight: FontWeight.bold, fontSize: _St.yaziS))),
               ),
               const SizedBox(width: 10),
               // Ürün adı
@@ -8193,7 +8376,8 @@ class _PartialPaymentDialogState extends State<_PartialPaymentDialog> {
                 child: Text(
                   item['product_name']?.toString() ?? '',
                   style: TextStyle(
-                    fontWeight: FontWeight.w500,
+                    fontSize: _St.yaziM,
+                    fontWeight: isSelected ? FontWeight.w700 : FontWeight.w600,
                     color: textColor,
                   ),
                 ),
@@ -8210,7 +8394,7 @@ class _PartialPaymentDialogState extends State<_PartialPaymentDialog> {
                   ),
                   child: Text(
                     'PARÇA $parcaEtiketi',
-                    style: const TextStyle(color: Color(0xFF6D28D9), fontSize: 10, fontWeight: FontWeight.bold),
+                    style: const TextStyle(color: Color(0xFF6D28D9), fontSize: _St.yaziXs, fontWeight: FontWeight.bold),
                   ),
                 ),
               // 28 Eki 2026 BOL: 1 urunu N kisiye bol (esit / tutar yaz). Dokunmatik: min 44.
@@ -8218,11 +8402,11 @@ class _PartialPaymentDialogState extends State<_PartialPaymentDialog> {
                 Padding(
                   padding: const EdgeInsets.only(right: 8),
                   child: Material(
-                    color: _isProcessing ? Colors.grey[300] : const Color(0xFF7C3AED),
-                    borderRadius: BorderRadius.circular(8),
+                    color: _isProcessing ? Colors.grey[300] : _St.notr,
+                    borderRadius: BorderRadius.circular(_St.yaricap),
                     child: InkWell(
                       onTap: _isProcessing ? null : () => _bol(item),
-                      borderRadius: BorderRadius.circular(8),
+                      borderRadius: BorderRadius.circular(_St.yaricap),
                       splashColor: Colors.white.withOpacity(0.35),
                       child: Container(
                         constraints: const BoxConstraints(minHeight: 44, minWidth: 68),
@@ -8232,7 +8416,7 @@ class _PartialPaymentDialogState extends State<_PartialPaymentDialog> {
                           children: [
                             Icon(Icons.call_split_rounded, color: Colors.white, size: 18),
                             SizedBox(width: 4),
-                            Text('Böl', style: TextStyle(color: Colors.white, fontSize: 14, fontWeight: FontWeight.bold)),
+                            Text('Böl', style: TextStyle(color: Colors.white, fontSize: _St.yaziS, fontWeight: FontWeight.bold)),
                           ],
                         ),
                       ),
@@ -8250,7 +8434,7 @@ class _PartialPaymentDialogState extends State<_PartialPaymentDialog> {
                   ),
                   child: Text(
                     paymentMethod == 'CASH' ? 'NAKİT' : 'KART',
-                    style: const TextStyle(color: Colors.white, fontSize: 10, fontWeight: FontWeight.bold),
+                    style: const TextStyle(color: Colors.white, fontSize: _St.yaziXs, fontWeight: FontWeight.bold),
                   ),
                 )
               else if (isIkram)
@@ -8263,7 +8447,7 @@ class _PartialPaymentDialogState extends State<_PartialPaymentDialog> {
                   ),
                   child: Text(
                     ZayiKurallari.kalemZayiMi(item) ? 'ZAYİ' : 'İKRAM',
-                    style: const TextStyle(color: Colors.white, fontSize: 10, fontWeight: FontWeight.bold),
+                    style: const TextStyle(color: Colors.white, fontSize: _St.yaziXs, fontWeight: FontWeight.bold),
                   ),
                 )
               else if (!isSelected)
@@ -8271,19 +8455,23 @@ class _PartialPaymentDialogState extends State<_PartialPaymentDialog> {
                   padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
                   margin: const EdgeInsets.only(right: 8),
                   decoration: BoxDecoration(
-                    color: unpaidBorder,
+                    color: const Color(0xFFF1F5F9),
                     borderRadius: BorderRadius.circular(4),
+                    border: Border.all(color: unpaidBorder),
                   ),
                   child: const Text(
                     'ÖDENMEDİ',
-                    style: TextStyle(color: Colors.white, fontSize: 10, fontWeight: FontWeight.bold),
+                    style: TextStyle(color: _St.notr, fontSize: _St.yaziXs, fontWeight: FontWeight.bold),
                   ),
                 ),
               // Fiyat (ikramda ustu cizili — tahsil edilmez)
               Text(
                 '${price.toStringAsFixed(2)} TL',
+                textAlign: TextAlign.right,
                 style: TextStyle(
-                  fontWeight: FontWeight.bold,
+                  fontSize: _St.yaziM,
+                  fontWeight: FontWeight.w800,
+                  fontFeatures: _kTabular,
                   color: textColor,
                   decoration: isIkram ? TextDecoration.lineThrough : null,
                   decorationColor: textColor,
@@ -8306,23 +8494,23 @@ class _PartialPaymentDialogState extends State<_PartialPaymentDialog> {
     final isDisabled = onTap == null;
     return Material(
       color: isDisabled ? Colors.grey[200] : color,
-      borderRadius: BorderRadius.circular(8),
+      borderRadius: BorderRadius.circular(_St.yaricap),
       child: InkWell(
         onTap: isDisabled ? null : () => onTap(),
-        borderRadius: BorderRadius.circular(8),
+        borderRadius: BorderRadius.circular(_St.yaricap),
         splashColor: Colors.white.withOpacity(0.35),
         child: Container(
-          constraints: const BoxConstraints(minHeight: 56),
+          constraints: const BoxConstraints(minHeight: 60),
           padding: const EdgeInsets.symmetric(vertical: 14, horizontal: 12),
           child: Row(
             mainAxisAlignment: MainAxisAlignment.center,
             children: [
-              Icon(icon, color: isDisabled ? Colors.grey[400] : Colors.white, size: 20),
+              Icon(icon, color: isDisabled ? Colors.grey[400] : Colors.white, size: 24),
               const SizedBox(width: 8),
               Flexible(
                 child: Text(
                   label,
-                  style: TextStyle(color: isDisabled ? Colors.grey[400] : Colors.white, fontSize: 14, fontWeight: FontWeight.w700),
+                  style: TextStyle(color: isDisabled ? Colors.grey[400] : Colors.white, fontSize: _St.yaziL, fontWeight: FontWeight.w800),
                   overflow: TextOverflow.ellipsis,
                 ),
               ),
@@ -8350,7 +8538,6 @@ class _BolDialog extends StatefulWidget {
 }
 
 class _BolDialogState extends State<_BolDialog> {
-  static const _mor = Color(0xFF7C3AED);
   // Elle yazılan parçalar (1..N-1); son parça KALAN. 9 yazılan + kalan = en çok 10.
   final List<TextEditingController> _girdiler = [TextEditingController()];
   static const int _enCokYazilan = KalemBolme.enCokParca - 1;
@@ -8428,14 +8615,17 @@ class _BolDialogState extends State<_BolDialog> {
     final parcalar = KalemBolme.esitBol(widget.satirTutari, parca);
     final aktif = parcalar != null;
     final onizleme = aktif ? parcalar.map((p) => p.toStringAsFixed(2)).join(' + ') : '—';
+    // 13 Ara 2026 GORSEL: vurgu = isletme ana rengi, yazi parlakliga gore (eski sabit mor yerine).
+    final ana = _posAnaRenk(context);
+    final anaYazi = _St.ustYazi(ana);
     return Expanded(
       child: Material(
-        color: aktif ? _mor : Colors.grey[200],
-        borderRadius: BorderRadius.circular(10),
+        color: aktif ? ana : Colors.grey[200],
+        borderRadius: BorderRadius.circular(_St.yaricap),
         child: InkWell(
           onTap: aktif ? () => Navigator.pop(context, {'mode': 'equal', 'parts': parca}) : null,
-          borderRadius: BorderRadius.circular(10),
-          splashColor: Colors.white.withOpacity(0.35),
+          borderRadius: BorderRadius.circular(_St.yaricap),
+          splashColor: anaYazi.withOpacity(0.25),
           child: Container(
             constraints: const BoxConstraints(minHeight: 76),
             padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 10),
@@ -8444,16 +8634,16 @@ class _BolDialogState extends State<_BolDialog> {
               children: [
                 Text(etiket,
                     style: TextStyle(
-                        color: aktif ? Colors.white : Colors.grey[500],
-                        fontSize: 18,
+                        color: aktif ? anaYazi : Colors.grey[500],
+                        fontSize: _St.yaziL,
                         fontWeight: FontWeight.bold)),
                 const SizedBox(height: 4),
                 Text(onizleme,
                     maxLines: 1,
                     overflow: TextOverflow.ellipsis,
                     style: TextStyle(
-                        color: aktif ? Colors.white.withOpacity(0.9) : Colors.grey[500],
-                        fontSize: 12)),
+                        color: aktif ? anaYazi.withOpacity(0.9) : Colors.grey[500],
+                        fontSize: _St.yaziXs)),
               ],
             ),
           ),
@@ -8468,36 +8658,30 @@ class _BolDialogState extends State<_BolDialog> {
     final hata = _tutarHatasi;
     final kalan = _kalanKurus;
     return Dialog(
-      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
+      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(_St.yaricap)),
+      clipBehavior: Clip.antiAlias,
       // Kucuk kasa ekraninda (768 px) hata metniyle tasmasin: pencere kaydirilabilir.
       child: SingleChildScrollView(
-        child: Container(
+        child: SizedBox(
         width: 480,
-        padding: const EdgeInsets.all(20),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            // 13 Ara 2026 GORSEL: ortak pencere basligi (baslik + satir tutari + buyuk kapat)
+            _PosPencereBasligi(
+              ikon: Icons.call_split_rounded,
+              baslik: 'Böl: ${widget.urunAdi}',
+              altBaslik: 'Satır tutarı: ${_tl(widget.satirTutari)}',
+              onKapat: () => Navigator.pop(context),
+            ),
+            Padding(
+        padding: const EdgeInsets.all(_St.b16),
         child: Column(
           mainAxisSize: MainAxisSize.min,
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            Row(children: [
-              const Icon(Icons.call_split_rounded, color: _mor, size: 26),
-              const SizedBox(width: 8),
-              Expanded(
-                child: Text('Böl: ${widget.urunAdi}',
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: const TextStyle(fontSize: 18, fontWeight: FontWeight.bold)),
-              ),
-              IconButton(
-                icon: const Icon(Icons.close_rounded),
-                iconSize: 28,
-                onPressed: () => Navigator.pop(context),
-              ),
-            ]),
-            const SizedBox(height: 2),
-            Text('Satır tutarı: ${_tl(widget.satirTutari)}',
-                style: TextStyle(fontSize: 15, color: Colors.grey[700], fontWeight: FontWeight.w600)),
-            const SizedBox(height: 16),
-            Text('Eşit böl', style: TextStyle(fontSize: 13, fontWeight: FontWeight.bold, color: Colors.grey[700])),
+            Text('Eşit böl', style: TextStyle(fontSize: _St.yaziS, fontWeight: FontWeight.w800, letterSpacing: 0.3, color: Colors.grey[700])),
             const SizedBox(height: 8),
             Row(children: [
               _esitDugme(2, "2'ye böl"),
@@ -8508,7 +8692,7 @@ class _BolDialogState extends State<_BolDialog> {
             ]),
             const SizedBox(height: 18),
             Text('Tutar yaz — son parça kalan tutar olur',
-                style: TextStyle(fontSize: 13, fontWeight: FontWeight.bold, color: Colors.grey[700])),
+                style: TextStyle(fontSize: _St.yaziS, fontWeight: FontWeight.w800, letterSpacing: 0.3, color: Colors.grey[700])),
             const SizedBox(height: 8),
             ConstrainedBox(
               constraints: BoxConstraints(maxHeight: MediaQuery.of(context).size.height * 0.3),
@@ -8519,16 +8703,16 @@ class _BolDialogState extends State<_BolDialog> {
                       padding: const EdgeInsets.only(bottom: 8),
                       child: Row(children: [
                         SizedBox(
-                          width: 74,
+                          width: 88,
                           child: Text('${i + 1}. parça',
-                              style: const TextStyle(fontSize: 15, fontWeight: FontWeight.w600)),
+                              style: const TextStyle(fontSize: _St.yaziM, fontWeight: FontWeight.w600)),
                         ),
                         Expanded(
                           child: TextField(
                             controller: _girdiler[i],
                             autofocus: i == 0,
                             keyboardType: const TextInputType.numberWithOptions(decimal: true),
-                            style: const TextStyle(fontSize: 20, fontWeight: FontWeight.bold),
+                            style: const TextStyle(fontSize: _St.yaziL, fontWeight: FontWeight.bold, fontFeatures: _kTabular),
                             decoration: const InputDecoration(
                               hintText: '0,00',
                               suffixText: 'TL',
@@ -8544,14 +8728,15 @@ class _BolDialogState extends State<_BolDialog> {
                     ),
                   Row(children: [
                     SizedBox(
-                      width: 74,
+                      width: 88,
                       child: Text('${_girdiler.length + 1}. parça',
-                          style: const TextStyle(fontSize: 15, fontWeight: FontWeight.w600)),
+                          style: const TextStyle(fontSize: _St.yaziM, fontWeight: FontWeight.w600)),
                     ),
                     Text('Kalan: ${_tl(KalemBolme.tl(kalan))}',
                         style: TextStyle(
-                            fontSize: 17,
-                            fontWeight: FontWeight.bold,
+                            fontSize: _St.yaziL,
+                            fontWeight: FontWeight.w800,
+                            fontFeatures: _kTabular,
                             color: kalan < 1 ? Colors.red[700] : const Color(0xFF047857))),
                   ]),
                 ]),
@@ -8561,20 +8746,20 @@ class _BolDialogState extends State<_BolDialog> {
             Row(children: [
               Expanded(
                 child: SizedBox(
-                  height: 48,
+                  height: 52,
                   child: OutlinedButton(
                     onPressed: _girdiler.length >= _enCokYazilan ? null : _parcaEkle,
-                    child: const Text('+ Parça ekle', style: TextStyle(fontSize: 16)),
+                    child: const Text('+ Parça ekle', style: TextStyle(fontSize: _St.yaziM)),
                   ),
                 ),
               ),
               const SizedBox(width: 8),
               Expanded(
                 child: SizedBox(
-                  height: 48,
+                  height: 52,
                   child: OutlinedButton(
                     onPressed: _girdiler.length <= 1 ? null : _parcaCikar,
-                    child: const Text('− Parça çıkar', style: TextStyle(fontSize: 16)),
+                    child: const Text('− Parça çıkar', style: TextStyle(fontSize: _St.yaziM)),
                   ),
                 ),
               ),
@@ -8582,18 +8767,17 @@ class _BolDialogState extends State<_BolDialog> {
             if (hata != null)
               Padding(
                 padding: const EdgeInsets.only(top: 8),
-                child: Text(hata, style: TextStyle(fontSize: 14, color: Colors.red[700])),
+                child: Text(hata, style: TextStyle(fontSize: _St.yaziS, fontWeight: FontWeight.w600, color: Colors.red[700])),
               ),
             const SizedBox(height: 16),
             Row(children: [
               Expanded(
                 child: SizedBox(
                   height: 56,
-                  child: ElevatedButton(
+                  // ikincil eylem: cerceveli dugme
+                  child: OutlinedButton(
                     onPressed: () => Navigator.pop(context),
-                    style: ElevatedButton.styleFrom(
-                        backgroundColor: Colors.grey[300], foregroundColor: Colors.black87),
-                    child: const Text('Vazgeç', style: TextStyle(fontSize: 17)),
+                    child: const Text('Vazgeç', style: TextStyle(fontSize: _St.yaziM)),
                   ),
                 ),
               ),
@@ -8604,17 +8788,19 @@ class _BolDialogState extends State<_BolDialog> {
                   height: 56,
                   child: ElevatedButton(
                     onPressed: parcalar == null ? null : _tutarlaGonder,
+                    // birincil eylem: isletme ana rengi (pencere temasindan), pasifken gri
                     style: ElevatedButton.styleFrom(
-                      backgroundColor: _mor,
-                      foregroundColor: Colors.white,
                       disabledBackgroundColor: Colors.grey[300],
                       disabledForegroundColor: Colors.grey[500],
                     ),
-                    child: const Text('Tutarlarla Böl', style: TextStyle(fontSize: 17, fontWeight: FontWeight.bold)),
+                    child: const Text('Tutarlarla Böl', style: TextStyle(fontSize: _St.yaziM, fontWeight: FontWeight.bold)),
                   ),
                 ),
               ),
             ]),
+          ],
+        ),
+            ),
           ],
         ),
         ),
@@ -8715,7 +8901,7 @@ class _IkramDialogState extends State<_IkramDialog> {
   /// zorunluysa sebepsiz onay PASIF; degilse "Sebepsiz Devam" ile bos gecilebilir.
   /// Doner: null = vazgec, String = sebep ('' = sebepsiz, sadece zorunlu DEGILKEN mumkun).
   Future<String?> _sebepSor() async {
-    return showDialog<String>(
+    return _posDialog<String>(
       context: context,
       barrierDismissible: false,
       builder: (ctx) {
@@ -8739,7 +8925,7 @@ class _IkramDialogState extends State<_IkramDialog> {
                 padding: const EdgeInsets.all(24),
                 decoration: BoxDecoration(
                   color: Colors.white,
-                  borderRadius: BorderRadius.circular(16),
+                  borderRadius: BorderRadius.circular(_St.yaricap),
                   boxShadow: [BoxShadow(color: Colors.black.withOpacity(0.3), blurRadius: 20)],
                 ),
                 child: Column(
@@ -8750,14 +8936,14 @@ class _IkramDialogState extends State<_IkramDialog> {
                       Icon(_zayi ? Icons.delete_sweep_rounded : Icons.card_giftcard_rounded, color: _turuncu, size: 24),
                       const SizedBox(width: 8),
                       Expanded(child: Text('$_ad Sebebi',
-                          style: const TextStyle(fontSize: 16, fontWeight: FontWeight.bold))),
+                          style: const TextStyle(fontSize: _St.yaziM, fontWeight: FontWeight.bold))),
                     ]),
                     const SizedBox(height: 4),
                     Text(
                       widget.sebepZorunlu
                           ? (_zayi ? 'Lütfen zayi sebebini seçin (zorunlu)' : 'Lütfen ikram sebebini seçin (zorunlu)')
                           : 'İkram sebebi seçebilirsiniz (opsiyonel)',
-                      style: TextStyle(color: Colors.grey[600], fontSize: 13),
+                      style: TextStyle(color: Colors.grey[600], fontSize: _St.yaziS),
                     ),
                     const SizedBox(height: 16),
                     if (listeVar)
@@ -8771,16 +8957,16 @@ class _IkramDialogState extends State<_IkramDialog> {
                               final isSelected = secilen == sebep;
                               return Material(
                                 color: isSelected ? _turuncu : Colors.grey[100],
-                                borderRadius: BorderRadius.circular(8),
+                                borderRadius: BorderRadius.circular(_St.yaricap),
                                 child: InkWell(
                                   onTap: () => setDlg(() => secilen = isSelected ? null : sebep),
-                                  borderRadius: BorderRadius.circular(8),
+                                  borderRadius: BorderRadius.circular(_St.yaricap),
                                   splashColor: _turuncu.withOpacity(0.3),
                                   child: Container(
                                     constraints: const BoxConstraints(minHeight: 48),
                                     padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
                                     decoration: BoxDecoration(
-                                      borderRadius: BorderRadius.circular(8),
+                                      borderRadius: BorderRadius.circular(_St.yaricap),
                                       border: Border.all(
                                           color: isSelected ? _turuncu : Colors.grey[300]!,
                                           width: isSelected ? 2 : 1),
@@ -8789,7 +8975,7 @@ class _IkramDialogState extends State<_IkramDialog> {
                                         style: TextStyle(
                                             color: isSelected ? Colors.white : Colors.grey[800],
                                             fontWeight: isSelected ? FontWeight.bold : FontWeight.normal,
-                                            fontSize: 13)),
+                                            fontSize: _St.yaziS)),
                                   ),
                                 ),
                               );
@@ -8809,7 +8995,7 @@ class _IkramDialogState extends State<_IkramDialog> {
                         decoration: BoxDecoration(
                           color: const Color(0xFFFFFBEB),
                           border: Border.all(color: const Color(0xFFFDE68A)),
-                          borderRadius: BorderRadius.circular(10),
+                          borderRadius: BorderRadius.circular(_St.yaricap),
                         ),
                         child: Column(
                           crossAxisAlignment: CrossAxisAlignment.start,
@@ -8819,7 +9005,7 @@ class _IkramDialogState extends State<_IkramDialog> {
                               const Icon(Icons.info_outline_rounded, size: 18, color: Color(0xFFB45309)),
                               const SizedBox(width: 7),
                               Expanded(child: Text(_zayi ? 'Tanımlı zayi sebebi yok' : 'Tanımlı ikram sebebi yok',
-                                  style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 13.5,
+                                  style: const TextStyle(fontWeight: FontWeight.bold, fontSize: _St.yaziS,
                                       color: Color(0xFF92400E)))),
                             ]),
                             const SizedBox(height: 8),
@@ -8827,7 +9013,7 @@ class _IkramDialogState extends State<_IkramDialog> {
                               widget.sebepZorunlu
                                   ? '$_ad yapabilmek için önce sebep listesi tanımlanmalı.'
                                   : 'Sebep listesi tanımlanmamış. Sebepsiz devam edebilirsiniz.',
-                              style: const TextStyle(fontSize: 12.5, color: Color(0xFF78350F)),
+                              style: const TextStyle(fontSize: _St.yaziXs, color: Color(0xFF78350F)),
                             ),
                             const SizedBox(height: 10),
                             Container(
@@ -8840,7 +9026,7 @@ class _IkramDialogState extends State<_IkramDialog> {
                               child: Text(
                                 'Panel → Mağaza Merkezi → ${_zayi ? 'Zayi' : 'İkram'} Sebepleri\n'
                                 '→ "+ Yeni Sebep" ile ekleyin.',
-                                style: const TextStyle(fontSize: 12, height: 1.45,
+                                style: const TextStyle(fontSize: _St.yaziXs, height: 1.45,
                                     fontWeight: FontWeight.w600, color: Color(0xFF92400E)),
                               ),
                             ),
@@ -8930,25 +9116,26 @@ class _IkramDialogState extends State<_IkramDialog> {
 
     if (!mounted) return;
     if (basarili == 0) {
-      ScaffoldMessenger.of(context).showSnackBar(SnackBar(
-        content: Text(iptal
-            ? '$_ad geri alınamadı: ${ilkHata ?? ''}'
-            : '$_ad yapılamadı: ${ilkHata ?? ''}'),
-        backgroundColor: Colors.red,
-      ));
+      _posBildirimGoster(
+          context,
+          iptal ? '$_ad geri alınamadı: ${ilkHata ?? ''}' : '$_ad yapılamadı: ${ilkHata ?? ''}',
+          Colors.red);
       return;
     }
     if (ilkHata != null) {
       // Kismi basari — kasiyer MUTLAKA gormeli (kalan kalemler isaretlenmedi).
-      ScaffoldMessenger.of(context).showSnackBar(SnackBar(
-        content: Text('DİKKAT: $basarili/${idler.length} kalem işlendi, kalanı '
-            'işlenemedi: $ilkHata'),
-        backgroundColor: Colors.orange[800],
-      ));
+      _posBildirimGoster(
+          context,
+          'DİKKAT: $basarili/${idler.length} kalem işlendi, kalanı '
+          'işlenemedi: $ilkHata',
+          Colors.orange[800]);
     }
     // Basari (tam veya kismi) -> dialog kapanir, "Tumunu Gor" tazelenmis halde gorunur.
     widget.onDone();
   }
+
+  // 13 Ara 2026 GORSEL: pencerenin vurgu rengi anlama gore — ZAYI kirmizi (kayip), IKRAM turuncu.
+  Color get _vurgu => _zayi ? _St.tehlike : _turuncu;
 
   @override
   Widget build(BuildContext context) {
@@ -8966,7 +9153,7 @@ class _IkramDialogState extends State<_IkramDialog> {
           height: MediaQuery.of(context).size.height * 0.75,
           decoration: BoxDecoration(
             color: Colors.white,
-            borderRadius: BorderRadius.circular(16),
+            borderRadius: BorderRadius.circular(_St.yaricap),
             boxShadow: [
               BoxShadow(color: Colors.black.withOpacity(0.18), blurRadius: 24, offset: const Offset(0, 8)),
             ],
@@ -8976,31 +9163,25 @@ class _IkramDialogState extends State<_IkramDialog> {
             children: [
               // Header
               Container(
-                padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 14),
-                decoration: const BoxDecoration(
-                  color: _turuncu,
-                  borderRadius: BorderRadius.only(
-                    topLeft: Radius.circular(16),
-                    topRight: Radius.circular(16),
-                  ),
-                ),
+                padding: const EdgeInsets.fromLTRB(_St.b16, _St.b8, _St.b8, _St.b8),
+                decoration: BoxDecoration(color: _vurgu),
                 child: Row(
                   children: [
-                    Icon(_zayi ? Icons.delete_sweep_rounded : Icons.card_giftcard_rounded, color: Colors.white, size: 22),
-                    const SizedBox(width: 10),
-                    Text(_ad, style: const TextStyle(color: Colors.white, fontSize: 18, fontWeight: FontWeight.bold)),
+                    Icon(_zayi ? Icons.delete_sweep_rounded : Icons.card_giftcard_rounded, color: Colors.white, size: 24),
+                    const SizedBox(width: _St.b12),
+                    Text(_ad, style: const TextStyle(color: Colors.white, fontSize: _St.yaziL, fontWeight: FontWeight.w800)),
                     const Spacer(),
                     Material(
                       color: Colors.white.withOpacity(0.2),
-                      borderRadius: BorderRadius.circular(8),
+                      borderRadius: BorderRadius.circular(_St.yaricap),
                       child: InkWell(
                         onTap: _isProcessing ? null : widget.onClose,
-                        borderRadius: BorderRadius.circular(8),
+                        borderRadius: BorderRadius.circular(_St.yaricap),
                         splashColor: Colors.white.withOpacity(0.3),
                         child: Container(
-                          constraints: const BoxConstraints(minHeight: 44, minWidth: 44),
-                          padding: const EdgeInsets.all(10),
-                          child: const Icon(Icons.close, color: Colors.white, size: 22),
+                          constraints: const BoxConstraints(minHeight: 52, minWidth: 52),
+                          padding: const EdgeInsets.all(_St.b12),
+                          child: const Icon(Icons.close, color: Colors.white, size: 28),
                         ),
                       ),
                     ),
@@ -9021,7 +9202,7 @@ class _IkramDialogState extends State<_IkramDialog> {
                             Padding(
                               padding: const EdgeInsets.only(bottom: 8),
                               child: Text(_zayi ? 'Zayi edilecek / geri alınacak kalemi seçin' : 'İkram edilecek / geri alınacak kalemi seçin',
-                                  style: TextStyle(fontWeight: FontWeight.bold, color: Colors.grey[700])),
+                                  style: TextStyle(fontSize: _St.yaziS, fontWeight: FontWeight.w800, letterSpacing: 0.3, color: Colors.grey[700])),
                             ),
                           ...secilebilirler.map((item) => _kalemSatiri(item, kilitli: false)),
                           if (odenmisler.isNotEmpty) ...[
@@ -9029,7 +9210,7 @@ class _IkramDialogState extends State<_IkramDialog> {
                             Padding(
                               padding: const EdgeInsets.only(bottom: 8),
                               child: Text(_zayi ? 'Ödenmiş / bölünmüş / ikramlı kalemler (zayi yapılamaz)' : 'Ödenmiş / bölünmüş kalemler (ikram edilemez)',
-                                  style: TextStyle(fontWeight: FontWeight.bold, color: Colors.green[700])),
+                                  style: TextStyle(fontSize: _St.yaziS, fontWeight: FontWeight.w800, letterSpacing: 0.3, color: Colors.green[700])),
                             ),
                             ...odenmisler.map((item) => _kalemSatiri(item, kilitli: true)),
                           ],
@@ -9037,37 +9218,41 @@ class _IkramDialogState extends State<_IkramDialog> {
                       ),
                     ),
                     Container(
-                      width: 230,
+                      width: 280,
                       decoration: BoxDecoration(
-                        color: Colors.grey[50],
+                        color: Colors.white,
                         border: Border(left: BorderSide(color: Colors.grey[200]!)),
                       ),
                       child: Column(
                         children: [
+                          // 13 Ara 2026 GORSEL: ozet blogu (saga hizali, esit genislikli tutar). Degerler AYNI.
                           Expanded(
-                            child: Padding(
-                              padding: const EdgeInsets.all(16),
-                              child: Column(
-                                crossAxisAlignment: CrossAxisAlignment.start,
+                            child: SingleChildScrollView(
+                              padding: const EdgeInsets.all(_St.b12),
+                              child: _PosOzetBlogu(
                                 children: [
                                   Text('Seçili: ${_selectedIds.length} kalem',
-                                      style: TextStyle(color: Colors.grey[600], fontSize: 13)),
-                                  const SizedBox(height: 8),
-                                  Text('${_seciliTutar.toStringAsFixed(2)} TL',
-                                      style: const TextStyle(fontSize: 26, fontWeight: FontWeight.bold, color: _turuncu)),
-                                  const Divider(),
+                                      style: TextStyle(color: Colors.grey[700], fontSize: _St.yaziS, fontWeight: FontWeight.w600)),
+                                  const SizedBox(height: _St.b4),
+                                  FittedBox(
+                                    fit: BoxFit.scaleDown,
+                                    alignment: Alignment.centerRight,
+                                    child: Text('${_seciliTutar.toStringAsFixed(2)} TL',
+                                        style: TextStyle(fontSize: _St.yaziToplam, fontWeight: FontWeight.w900, color: _vurgu, fontFeatures: _kTabular)),
+                                  ),
+                                  const Divider(height: _St.b16),
                                   Text(
                                     widget.sebepZorunlu
                                         ? 'Sebep seçimi ZORUNLU'
                                         : 'Sebep seçimi opsiyonel',
-                                    style: TextStyle(color: Colors.grey[600], fontSize: 12),
+                                    style: TextStyle(color: Colors.grey[700], fontSize: _St.yaziS, fontWeight: widget.sebepZorunlu ? FontWeight.w800 : FontWeight.w500),
                                   ),
                                   if (karisikSecim)
                                     Padding(
-                                      padding: const EdgeInsets.only(top: 8),
+                                      padding: const EdgeInsets.only(top: _St.b8),
                                       child: Text(
                                         _zayi ? 'Zayi ve normal kalemleri aynı anda seçmeyin.' : 'İkramlı ve normal kalemleri aynı anda seçmeyin.',
-                                        style: TextStyle(color: Colors.red[700], fontSize: 12, fontWeight: FontWeight.w600),
+                                        style: TextStyle(color: Colors.red[700], fontSize: _St.yaziS, fontWeight: FontWeight.w700),
                                       ),
                                     ),
                                 ],
@@ -9083,17 +9268,17 @@ class _IkramDialogState extends State<_IkramDialog> {
                                   child: _ikramBtn(
                                     icon: Icons.card_giftcard_rounded,
                                     label: _zayi ? 'Zayi Yap' : 'İkram Yap',
-                                    color: _turuncu,
+                                    color: _vurgu,
                                     onTap: !_isProcessing && _seciliHepsiNormal ? _ikramYap : null,
                                   ),
                                 ),
-                                const SizedBox(height: 6),
+                                const SizedBox(height: _St.b8),
                                 SizedBox(
                                   width: double.infinity,
                                   child: _ikramBtn(
                                     icon: Icons.undo_rounded,
                                     label: _zayi ? 'Zayiyi Geri Al' : 'İkramı Geri Al',
-                                    color: Colors.blueGrey,
+                                    color: _St.notr,
                                     onTap: !_isProcessing && _seciliHepsiIkram ? _geriAl : null,
                                   ),
                                 ),
@@ -9107,7 +9292,7 @@ class _IkramDialogState extends State<_IkramDialog> {
                 ),
               ),
 
-              if (_isProcessing) const LinearProgressIndicator(color: _turuncu),
+              if (_isProcessing) LinearProgressIndicator(color: _vurgu),
             ],
           ),
         ),
@@ -9124,45 +9309,46 @@ class _IkramDialogState extends State<_IkramDialog> {
 
     final Color borderColor = kilitli
         ? Colors.green[300]!
-        : (isSelected ? _turuncu : (isIkram ? _turuncu.withOpacity(0.5) : Colors.grey[300]!));
+        : (isSelected ? _vurgu : (isIkram ? _turuncu.withOpacity(0.5) : const Color(0xFFCBD5E1)));
     final Color bgColor = kilitli
         ? Colors.green[50]!
-        : (isSelected ? _turuncu.withOpacity(0.10) : (isIkram ? _turuncu.withOpacity(0.05) : Colors.white));
+        : (isSelected ? Color.alphaBlend(_vurgu.withOpacity(0.10), Colors.white) : (isIkram ? _turuncu.withOpacity(0.05) : Colors.white));
 
     return Material(
       color: Colors.transparent,
       child: InkWell(
         onTap: (kilitli || _isProcessing || itemId == null) ? null : () => _toggle(itemId),
-        borderRadius: BorderRadius.circular(10),
+        borderRadius: BorderRadius.circular(_St.yaricap),
         child: Container(
-          margin: const EdgeInsets.only(bottom: 6),
-          padding: const EdgeInsets.all(12),
+          margin: const EdgeInsets.only(bottom: _St.b8),
+          padding: const EdgeInsets.symmetric(horizontal: _St.b12, vertical: _St.b8),
+          constraints: const BoxConstraints(minHeight: 60), // dokunmatik: buyuk satir
           decoration: BoxDecoration(
             color: bgColor,
-            borderRadius: BorderRadius.circular(10),
+            borderRadius: BorderRadius.circular(_St.yaricap),
             border: Border.all(color: borderColor, width: isSelected ? 2 : 1),
           ),
           child: Row(
             children: [
               if (!kilitli)
                 Container(
-                  width: 24, height: 24,
-                  margin: const EdgeInsets.only(right: 10),
+                  width: 28, height: 28,
+                  margin: const EdgeInsets.only(right: _St.b12),
                   decoration: BoxDecoration(
-                    color: isSelected ? _turuncu : Colors.white,
-                    borderRadius: BorderRadius.circular(6),
-                    border: Border.all(color: isSelected ? _turuncu : Colors.grey[400]!, width: 2),
+                    color: isSelected ? _vurgu : Colors.white,
+                    borderRadius: BorderRadius.circular(_St.yaricap),
+                    border: Border.all(color: isSelected ? _vurgu : const Color(0xFF94A3B8), width: 2),
                   ),
-                  child: isSelected ? const Icon(Icons.check, color: Colors.white, size: 16) : null,
+                  child: isSelected ? const Icon(Icons.check, color: Colors.white, size: 20) : null,
                 ),
               Container(
-                width: 28, height: 28,
+                width: 32, height: 32,
                 decoration: BoxDecoration(
-                  color: kilitli ? Colors.green : (isIkram ? _turuncu : Colors.grey[600]),
-                  borderRadius: BorderRadius.circular(6),
+                  color: kilitli ? Colors.green : (isIkram ? _turuncu : _St.notr),
+                  borderRadius: BorderRadius.circular(_St.yaricap),
                 ),
                 child: Center(child: Text('$qty',
-                    style: const TextStyle(color: Colors.white, fontWeight: FontWeight.bold, fontSize: 12))),
+                    style: const TextStyle(color: Colors.white, fontWeight: FontWeight.bold, fontSize: _St.yaziS))),
               ),
               const SizedBox(width: 10),
               Expanded(
@@ -9170,12 +9356,12 @@ class _IkramDialogState extends State<_IkramDialog> {
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
                     Text(item['product_name']?.toString() ?? '',
-                        style: const TextStyle(fontWeight: FontWeight.w500, color: Color(0xFF1F2937))),
+                        style: TextStyle(fontSize: _St.yaziM, fontWeight: isSelected ? FontWeight.w700 : FontWeight.w600, color: _St.metin)),
                     if (isIkram && (item['ikram_reason'] ?? '').toString().trim().isNotEmpty)
                       Text((item['ikram_reason'] ?? '').toString(),
                           maxLines: 1,
                           overflow: TextOverflow.ellipsis,
-                          style: TextStyle(fontSize: 11, color: Colors.orange[800], fontStyle: FontStyle.italic)),
+                          style: TextStyle(fontSize: _St.yaziXs, color: Colors.orange[800], fontStyle: FontStyle.italic)),
                   ],
                 ),
               ),
@@ -9190,7 +9376,7 @@ class _IkramDialogState extends State<_IkramDialog> {
                     border: Border.all(color: const Color(0xFF7C3AED).withOpacity(0.5)),
                   ),
                   child: Text('PARÇA ${KalemBolme.parcaEtiketi(item)}',
-                      style: const TextStyle(color: Color(0xFF6D28D9), fontSize: 10, fontWeight: FontWeight.bold)),
+                      style: const TextStyle(color: Color(0xFF6D28D9), fontSize: _St.yaziXs, fontWeight: FontWeight.bold)),
                 ),
               if (isIkram)
                 Container(
@@ -9201,13 +9387,16 @@ class _IkramDialogState extends State<_IkramDialog> {
                     borderRadius: BorderRadius.circular(4),
                   ),
                   child: Text(ZayiKurallari.kalemZayiMi(item) ? 'ZAYİ' : 'İKRAM',
-                      style: const TextStyle(color: Colors.white, fontSize: 10, fontWeight: FontWeight.bold)),
+                      style: const TextStyle(color: Colors.white, fontSize: _St.yaziXs, fontWeight: FontWeight.bold)),
                 ),
               Text(
                 '${price.toStringAsFixed(2)} TL',
+                textAlign: TextAlign.right,
                 style: TextStyle(
-                  fontWeight: FontWeight.bold,
-                  color: isIkram ? Colors.grey[500] : const Color(0xFF1F2937),
+                  fontSize: _St.yaziM,
+                  fontWeight: FontWeight.w800,
+                  fontFeatures: _kTabular,
+                  color: isIkram ? Colors.grey[500] : _St.metin,
                   decoration: isIkram ? TextDecoration.lineThrough : null,
                   decorationColor: Colors.grey[600],
                 ),
@@ -9228,25 +9417,25 @@ class _IkramDialogState extends State<_IkramDialog> {
     final isDisabled = onTap == null;
     return Material(
       color: isDisabled ? Colors.grey[200] : color,
-      borderRadius: BorderRadius.circular(8),
+      borderRadius: BorderRadius.circular(_St.yaricap),
       child: InkWell(
         onTap: onTap,
-        borderRadius: BorderRadius.circular(8),
+        borderRadius: BorderRadius.circular(_St.yaricap),
         splashColor: Colors.white.withOpacity(0.35),
         child: Container(
-          constraints: const BoxConstraints(minHeight: 56),
+          constraints: const BoxConstraints(minHeight: 60),
           padding: const EdgeInsets.symmetric(vertical: 14, horizontal: 12),
           child: Row(
             mainAxisAlignment: MainAxisAlignment.center,
             children: [
-              Icon(icon, color: isDisabled ? Colors.grey[400] : Colors.white, size: 20),
+              Icon(icon, color: isDisabled ? Colors.grey[400] : Colors.white, size: 24),
               const SizedBox(width: 8),
               Flexible(
                 child: Text(
                   label,
                   style: TextStyle(
                       color: isDisabled ? Colors.grey[400] : Colors.white,
-                      fontSize: 14, fontWeight: FontWeight.w700),
+                      fontSize: _St.yaziM, fontWeight: FontWeight.w800),
                   overflow: TextOverflow.ellipsis,
                 ),
               ),

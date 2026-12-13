@@ -1078,7 +1078,7 @@ class PrinterService {
     if (paymentMethod != null) {
       bytes += generator.hr();
       bytes += generator.text(
-        'Odeme: ${_paymentMethodLabel(paymentMethod)}',
+        'Odeme: ${_turkishToAscii(_paymentMethodLabel(paymentMethod.toString()))}',
         styles: const PosStyles(align: PosAlign.center),
       );
     }
@@ -1124,7 +1124,7 @@ class PrinterService {
     );
     if (contactPhone.isNotEmpty) {
       bytes += generator.text(
-        'Tel: $contactPhone',
+        'Tel: ${_turkishToAscii(contactPhone.toString())}',
         styles: const PosStyles(align: PosAlign.center),
       );
     }
@@ -1133,7 +1133,7 @@ class PrinterService {
     // ===== ORDER INFO =====
     final orderNumber = order['order_number'] ?? order['ticket_number'] ?? '';
     bytes += generator.text(
-      'SIPARIS: #$orderNumber',
+      'SIPARIS: #${_turkishToAscii(orderNumber.toString())}',
       styles: const PosStyles(bold: true),
     );
     bytes += generator.text('Tarih: ${_formatDate(order['created_at']?.toString())}');
@@ -1145,15 +1145,15 @@ class PrinterService {
       styles: const PosStyles(bold: true),
     );
 
-    final customerName = _turkishToAscii(order['customer_name'] ?? 'Misafir');
+    final customerName = _turkishToAscii((order['customer_name'] ?? 'Misafir').toString());
     bytes += generator.text(customerName);
 
     if (order['customer_phone'] != null && order['customer_phone'].toString().isNotEmpty) {
-      bytes += generator.text('Tel: ${order['customer_phone']}');
+      bytes += generator.text('Tel: ${_turkishToAscii(order['customer_phone'].toString())}');
     }
 
     if (order['customer_address'] != null && order['customer_address'].toString().isNotEmpty) {
-      bytes += generator.text(_turkishToAscii(order['customer_address']));
+      bytes += generator.text(_turkishToAscii(order['customer_address'].toString()));
     }
 
     if (order['courier_notes'] != null && order['courier_notes'].toString().isNotEmpty) {
@@ -1274,7 +1274,7 @@ class PrinterService {
       if (paymentMethod != null) {
         bytes += generator.hr();
         bytes += generator.text(
-          'Odeme: ${_paymentMethodLabel(paymentMethod)}',
+          'Odeme: ${_turkishToAscii(_paymentMethodLabel(paymentMethod.toString()))}',
           styles: const PosStyles(align: PosAlign.center, bold: true),
         );
       }
@@ -2224,7 +2224,7 @@ class PrinterService {
 
     // Masa bilgisi
     final sectionName = _turkishToAscii(table['section_name'] ?? '');
-    final tableNumber = table['table_number'] ?? '-';
+    final tableNumber = _turkishToAscii((table['table_number'] ?? '-').toString());
     bytes += generator.text(
       'Masa: ${sectionName.isNotEmpty ? "$sectionName - " : ""}$tableNumber',
       styles: const PosStyles(bold: true, height: PosTextSize.size2),

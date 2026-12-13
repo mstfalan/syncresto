@@ -132,7 +132,7 @@ class _ProductDetailModalState extends State<ProductDetailModal> {
     try {
       final productId = _safeInt(widget.product['id']);
       if (productId == null) throw Exception('Product ID is null');
-      await widget.apiService.addTicketItem(
+      final sonuc = await widget.apiService.addTicketItem(
         ticketId: widget.ticketId,
         productId: productId,
         productName: widget.product['name']?.toString() ?? '',
@@ -142,6 +142,11 @@ class _ProductDetailModalState extends State<ProductDetailModal> {
         notes: _buildNotes().isNotEmpty ? _buildNotes() : null,
         waiterId: widget.waiterId,
       );
+      // 13 Ara 2026 denetim (K2): adisyon baska kasada kapanmissa urun eklenmedi -> soyle, pencereyi kapatma.
+      if (sonuc['success'] == false && sonuc['code'] == 'adisyon_kapali') {
+        _showError(sonuc['error']?.toString() ?? 'Ürün eklenemedi');
+        return;
+      }
 
       widget.onItemAdded();
 

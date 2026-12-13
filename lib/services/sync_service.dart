@@ -14,6 +14,7 @@ import 'push_ayna.dart'; // 21 Eki 2026 (F): push ile hedefli ayna
 import 'mark_printed_tekrar.dart';
 import 'websocket_service.dart';
 import 'performans_olcum.dart';
+import 'kuyruk_hata_sinifi.dart'; // 13 Ara 2026 denetim Y1
 
 /// API key geçersiz veya pasif olduğunda fırlatılır
 class ApiKeyInvalidException implements Exception {
@@ -42,6 +43,20 @@ class SyncService {
   StreamSubscription? _connectivitySub; // eskiden tutulmuyordu → cancel edilemiyordu
   bool _isBgUpdating = false;           // backgroundCacheUpdate re-entry guard
   bool _isSyncing = false;
+  // 13 Ara 2026 denetim (Y1): bu turda gecici (ag) hata goruldu mu? Goruldukten sonra turun kalanini
+  // denemek ayni hatayi tekrarlar; tur kesilir, kayitlar deneme hakki yemeden sonraki tura kalir.
+  bool _geciciHataBuTur = false;
+
+  /// Kuyruk kaydinin hatasini isler: istek sunucuya HIC ULASMADIYSA deneme hakki yemez ve tur kesilir;
+  /// diger her hata (sonucu belirsiz olanlar dahil) eskisi gibi markSyncFailed (3. denemede failed).
+  Future<void> _hataIsle(int syncId, Object e) async {
+    if (kuyrukHatasiGeciciMi(e)) {
+      _geciciHataBuTur = true;
+      await _localDb.markSyncGecici(syncId, 'GECICI: $e');
+      return;
+    }
+    await _localDb.markSyncFailed(syncId, e.toString());
+  }
   // 6 Tem 2026 (offline fix Adim 5): 10sn sync tick sayaci. Her 3. tikta (~30sn) tablo-sync +
   // cleanup da calisir. Boylece connectionStream event'i gelmeyen (fake-online->gercek-online,
   // NIC hic dusmemis) durumda da toparlanma olur.
@@ -837,6 +852,7 @@ class SyncService {
     if (!_connectivity.isOnline) return;
 
     _isSyncing = true;
+    _geciciHataBuTur = false;
     print('[Sync] Bekleyen işlemler kontrol ediliyor...');
 
     try {
@@ -849,6 +865,7 @@ class SyncService {
 
       // Önce bağımlılığı olmayanları işle
       for (final item in allPending) {
+        if (_geciciHataBuTur) break; // Y1: ag hatasi goruldu, tur kesilir
         final dependsOn = item['depends_on_sync_id'] as int?;
 
         if (dependsOn == null) {
@@ -862,6 +879,7 @@ class SyncService {
 
       // Sonra bağımlılığı tamamlanmış olanları işle
       for (final item in allPending) {
+        if (_geciciHataBuTur) break; // Y1: ag hatasi goruldu, tur kesilir
         final dependsOn = item['depends_on_sync_id'] as int?;
         final syncId = item['id'] as int;
 
@@ -969,6 +987,21 @@ class SyncService {
 
     print('[Sync] İşleniyor: $description (sync_id: $syncId)');
 
+    // 13 Ara 2026 denetim (K2 senaryo C): kapanis/iptal yalniz SON kalem kaydina bagliydi; daha onceki bir
+    // kalem gecici hatayla beklerken son kalem gecerse kapanis gidiyor, onceki kalem sonra KAPALI adisyona
+    // yaziliyordu (final_total eksik). Bu adisyonun kendinden once kuyruga girmis bekleyen kalem kaydi varsa
+    // kapanis/iptal bu tur BEKLER (hata sayilmaz, deneme hakki yemez). failed/dead_letter kalem kilitlemez.
+    if (entityType == 'ticket' && (action == 'close' || action == 'void') && localId != null) {
+      try {
+        // Fable 5: ApiService'te kaydi SUREN (henuz kuyruga yazilmamis) ekleme varsa da bekle.
+        if (suruyorUrunKaydiSayaci() > 0 ||
+            await _localDb.bekleyenKalemKaydiVar(localId, oncekiSyncId: syncId)) {
+          print('[Sync] $action bekletildi: adisyonun bekleyen kalem kaydi var (local=$localId)');
+          return false;
+        }
+      } catch (_) {}
+    }
+
     try {
       switch (entityType) {
         case 'ticket':
@@ -987,7 +1020,7 @@ class SyncService {
         operation: '$action $entityType',
         error: e,
       );
-      await _localDb.markSyncFailed(syncId, e.toString());
+      await _hataIsle(syncId, e);
       return false;
     }
   }
@@ -1197,7 +1230,7 @@ class SyncService {
           // 🔴 Fable: zombi olmasin -> markSyncFailed (retry/dead_letter).
           print('[Sync] mark_printed sync hatasi: $e');
           _logService.logSyncError('mark_printed sync hatasi', operation: 'mark_printed', error: e);
-          await _localDb.markSyncFailed(syncId, e.toString());
+          await _hataIsle(syncId, e);
         }
         return false;
 
@@ -1228,7 +1261,7 @@ class SyncService {
           // Zombi olmasin -> markSyncFailed (retry_count -> max_retries -> dead_letter).
           print('[Sync] mark_job_printed sync hatasi: $e');
           _logService.logSyncError('mark_job_printed sync hatasi', operation: 'mark_job_printed', error: e);
-          await _localDb.markSyncFailed(syncId, e.toString());
+          await _hataIsle(syncId, e);
         }
         return false;
     }
@@ -1385,6 +1418,9 @@ class SyncService {
           return true;
         }
         _logService.logSyncError('Item sync basarisiz', operation: 'item_add');
+        // 13 Ara 2026 (Fable 6b): sayac artmadan false donerse kayit sonsuza 'pending' kalir ve K2 kapisi
+        // yuzunden adisyonun kapanisini da kilitler. Say (3'te failed, kasada gorunur).
+        await _localDb.markSyncFailed(syncId, 'add_item success!=true');
         return false;
 
       case 'cancel_item':
@@ -1439,7 +1475,8 @@ class SyncService {
 
         if (serverItemId != null) {
           try {
-            await _dio!.delete('/api/pos/tickets/$serverTicketId/items/$serverItemId');
+            // 1.7.15: kuyruk TEKRARI oldugunu bildir — sunucu kapali adisyonda cevrimici iptali 409 ile reddeder.
+            await _dio!.delete('/api/pos/tickets/$serverTicketId/items/$serverItemId', data: {'is_offline': true});
             print('[Sync] Item cancel sync başarılı: server_item=$serverItemId');
             _logService.logSync('Item cancel sync basarili', operation: 'item_cancel', count: 1);
           } catch (e) {
@@ -1447,7 +1484,7 @@ class SyncService {
             // "tamamlandi" sanilir (sessiz veri kaybi — urun backend'de iptal EDILMEDI). markSyncFailed.
             print('[Sync] Item cancel API hatası: $e');
             _logService.logSyncError('Item cancel sync hatasi', operation: 'item_cancel', error: e);
-            await _localDb.markSyncFailed(syncId, e.toString());
+            await _hataIsle(syncId, e);
             return false;
           }
         }
@@ -1561,7 +1598,7 @@ class SyncService {
           // sonsuz PENDING zombi. markSyncFailed -> retry_count++ -> 3'te failed -> dead_letter (kullanici gorur/siler).
           print('[Sync] Item update sync hatası: $e');
           _logService.logSyncError('Item update sync hatasi', operation: 'item_update', error: e);
-          await _localDb.markSyncFailed(syncId, e.toString());
+          await _hataIsle(syncId, e);
         }
         return false;
 
@@ -1619,7 +1656,7 @@ class SyncService {
           // 🔴 Fable: 404 yutulup zombi olmasin -> markSyncFailed (retry/dead_letter).
           print('[Sync] Item delete sync hatası: $e');
           _logService.logSyncError('Item delete sync hatasi', operation: 'item_delete', error: e);
-          await _localDb.markSyncFailed(syncId, e.toString());
+          await _hataIsle(syncId, e);
         }
         return false;
 
@@ -1653,7 +1690,7 @@ class SyncService {
           // 🔴 Fable: zombi olmasin -> markSyncFailed.
           print('[Sync] Move item hatası: $e');
           _logService.logSyncError('Item move sync hatasi', operation: 'item_move', error: e);
-          await _localDb.markSyncFailed(syncId, e.toString());
+          await _hataIsle(syncId, e);
         }
         return false;
     }

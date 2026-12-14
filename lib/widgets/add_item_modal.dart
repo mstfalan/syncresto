@@ -1,5 +1,6 @@
 import 'dart:async'; // 13 Ara 2026: kisisel dizilim (surukleme sirasinda oto kaydirma zamanlayicisi)
 import 'dart:convert';
+import 'dart:math' as math; // 14 Ara 2026: urun karti yuksekligi (ekran/yazi olcegine gore)
 import 'dart:io';
 import 'package:dio/dio.dart';   // 6 Agu 2026 — icerik kilidi (400) hatasini kullaniciya anlamli gostermek icin
 import 'package:flutter/gestures.dart'; // 13 Ara 2026: kisisel dizilim (fare/dokunma surukleme taniyicilari)
@@ -5891,12 +5892,20 @@ class _AddItemModalState extends State<AddItemModal> {
         final urunSira = _duzenleModu && _urunDizilimiUygulanir
             ? _filteredProducts.map(_kimlikAnahtari).toList()
             : const <String>[];
+        // 14 Ara 2026 (Mustafa: "ekranlara gore responsive degil"): kart yuksekligi sabit orandan degil,
+        // yazi blogunun (ad 2 satir + fiyat, isletim sistemi yazi buyutmesi dahil) GERCEK ihtiyacindan
+        // asagi inmez. Eski oran (0.85 / 1.5) yeterliyse kart AYNI kalir; yalniz dar/olcekli ekranda uzar.
+        final yaziH = _kartYaziYuksekligi(context);
+        final kartGen = math.max(40.0, (constraints.maxWidth - 2 * _St.b8 - (crossAxisCount - 1) * _St.b8) / crossAxisCount);
+        final kartYuk = widget.showProductImages
+            ? math.max(kartGen / 0.85, kartGen * 0.5 + yaziH)
+            : math.max(kartGen / 1.5, yaziH + 18);
         return GridView.builder(
           // aralar 10 -> 8 (asagi yuvarlandi): urun kartlari eskisinden KUCUK olmaz
           padding: const EdgeInsets.all(_St.b8),
           gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
             crossAxisCount: crossAxisCount,
-            childAspectRatio: widget.showProductImages ? 0.85 : 1.5,
+            mainAxisExtent: kartYuk,
             crossAxisSpacing: _St.b8,
             mainAxisSpacing: _St.b8,
           ),
@@ -5929,6 +5938,14 @@ class _AddItemModalState extends State<AddItemModal> {
     return m;
   }
 
+  /// 14 Ara 2026: urun kartinin YAZI blogu (ad 2 satir + fiyat + ic bosluk) icin gereken yukseklik.
+  /// Isletim sistemi yazi buyutmesi (textScaler) dahil; kart ve izgara bu degerle boyutlanir.
+  double _kartYaziYuksekligi(BuildContext context) {
+    final s = MediaQuery.textScalerOf(context);
+    // fiyat satiri 1.45 (Material varsayilan satir yuksekligi ~1.43; Fable 14 Ara: 1.3 eksik kaliyordu)
+    return 12 + 2 * s.scale(_St.yaziS) * 1.15 + s.scale(_St.yaziM) * 1.45 + 4;
+  }
+
   Widget _buildProductCard(Map<String, dynamic> product, ThemeProvider theme, {double adet = 0}) {
     final isOutOfStock = product['is_out_of_stock'] == 1 || product['is_out_of_stock'] == true;
     final hasImage = product['image'] != null && product['image'].toString().isNotEmpty;
@@ -5948,7 +5965,10 @@ class _AddItemModalState extends State<AddItemModal> {
       // Cok alcak kartta (dar pencere) ad tek satira iner: tasma olmaz.
       // 2 satir ad + fiyat ~52 px ister; gorselsiz kartta ustte rozet/isaret varsa ~18 px daha.
       final ustBosluk = !gorselli && (rozetVar || tartili || secenekli);
-      final adSatir = kisit.maxHeight >= (ustBosluk ? 70 : 52) ? 2 : 1;
+      // 14 Ara 2026: esik yazi olcegiyle (olcek 1'de eskisiyle ayni: ~53 / ~71 px)
+      final olcek = MediaQuery.textScalerOf(ctx);
+      final ikiSatir = 2 * olcek.scale(_St.yaziS) * 1.15 + olcek.scale(_St.yaziM) * 1.45;
+      final adSatir = kisit.maxHeight >= ikiSatir + (ustBosluk ? 18 : 0) ? 2 : 1;
       return Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
@@ -6012,17 +6032,23 @@ class _AddItemModalState extends State<AddItemModal> {
             child: Stack(
               children: [
                 Positioned.fill(
+                  // 14 Ara 2026: gorselli kartta yazi alani SABIT ORAN (3:2) degil, gercek ihtiyac kadar
+                  // (ad + fiyat); gorsel kalan alani alir. Ad artik fiyatin altinda ezilip kaybolmaz.
                   child: gorselli
-                      ? Column(
-                          crossAxisAlignment: CrossAxisAlignment.stretch,
-                          children: [
-                            Expanded(
-                              flex: 3,
-                              child: _buildProductImage(product),
-                            ),
-                            Expanded(flex: 2, child: Padding(padding: const EdgeInsets.fromLTRB(_St.b8, 6, _St.b8, 6), child: metin)),
-                          ],
-                        )
+                      ? LayoutBuilder(builder: (ctx, kisit) {
+                          // izgaranin ayirdigi (0.5*gen + yazi) alani geri ALMA; yalniz baska (sabit oranli) yerde %60 tavan
+                          final yaziAlani = math.min(_kartYaziYuksekligi(ctx), math.max(kisit.maxHeight * 0.6, kisit.maxHeight - kisit.maxWidth * 0.5));
+                          return Column(
+                            crossAxisAlignment: CrossAxisAlignment.stretch,
+                            children: [
+                              Expanded(child: _buildProductImage(product)),
+                              SizedBox(
+                                height: yaziAlani,
+                                child: Padding(padding: const EdgeInsets.fromLTRB(_St.b8, 6, _St.b8, 6), child: metin),
+                              ),
+                            ],
+                          );
+                        })
                       // 13 Ara 2026 (Mustafa): gorselsiz kartta urun adinin BAS HARF dairesi (kategori renginde) GERI
                       // geldi (1.7.13 gorunumu). Dar kartta (<132 px) daire yer kaplamaz, ad alani tasmasin.
                       : LayoutBuilder(builder: (ctx, kisit) => Row(
@@ -8347,41 +8373,11 @@ class _PartialPaymentDialogState extends State<_PartialPaymentDialog> {
               width: isSelected ? 2 : 1,
             ),
           ),
-          child: Row(
-            children: [
-              // Checkbox (ikram kaleminde checkbox YOK — secilemez)
-              if (!isPaid && !isIkram)
-                Container(
-                  width: 28, height: 28,
-                  margin: const EdgeInsets.only(right: _St.b12),
-                  decoration: BoxDecoration(
-                    color: isSelected ? vurgu : Colors.white,
-                    borderRadius: BorderRadius.circular(_St.yaricap),
-                    border: Border.all(color: isSelected ? vurgu : const Color(0xFF94A3B8), width: 2),
-                  ),
-                  child: isSelected ? Icon(Icons.check, color: _St.ustYazi(vurgu), size: 20) : null,
-                ),
-              // Miktar
-              Container(
-                width: 32, height: 32,
-                decoration: BoxDecoration(
-                  color: qtyBg,
-                  borderRadius: BorderRadius.circular(_St.yaricap),
-                ),
-                child: Center(child: Text('$qty', style: TextStyle(color: _St.ustYazi(qtyBg), fontWeight: FontWeight.bold, fontSize: _St.yaziS))),
-              ),
-              const SizedBox(width: 10),
-              // Ürün adı
-              Expanded(
-                child: Text(
-                  item['product_name']?.toString() ?? '',
-                  style: TextStyle(
-                    fontSize: _St.yaziM,
-                    fontWeight: isSelected ? FontWeight.w700 : FontWeight.w600,
-                    color: textColor,
-                  ),
-                ),
-              ),
+          // 14 Ara 2026 (Mustafa: "ekranlara gore responsive degil"): dar pencerede ad + Bol + rozet + fiyat
+          // tek satira sigmiyor, ad harf harf kiriliyordu. Dar ise Bol/rozet/fiyat ADIN ALTINA iner; genis ekran AYNI.
+          child: LayoutBuilder(builder: (ctx, kisit) {
+          final dar = kisit.maxWidth < 560;
+          final ekler = <Widget>[
               // 28 Eki 2026 BOL: parca etiketi — bolunmus grup uyesi (ana 1/N, parcalar 2..N/N)
               if (parcaEtiketi != null)
                 Container(
@@ -8464,8 +8460,17 @@ class _PartialPaymentDialogState extends State<_PartialPaymentDialog> {
                     style: TextStyle(color: _St.notr, fontSize: _St.yaziXs, fontWeight: FontWeight.bold),
                   ),
                 ),
-              // Fiyat (ikramda ustu cizili — tahsil edilmez)
-              Text(
+          ];
+          final adYazi = Text(
+                  item['product_name']?.toString() ?? '',
+                  style: TextStyle(
+                    fontSize: _St.yaziM,
+                    fontWeight: isSelected ? FontWeight.w700 : FontWeight.w600,
+                    color: textColor,
+                  ),
+                );
+          // Fiyat (ikramda ustu cizili — tahsil edilmez)
+          final fiyatYazi = Text(
                 '${price.toStringAsFixed(2)} TL',
                 textAlign: TextAlign.right,
                 style: TextStyle(
@@ -8476,9 +8481,61 @@ class _PartialPaymentDialogState extends State<_PartialPaymentDialog> {
                   decoration: isIkram ? TextDecoration.lineThrough : null,
                   decorationColor: textColor,
                 ),
+              );
+          return Row(
+            children: [
+              // Checkbox (ikram kaleminde checkbox YOK — secilemez)
+              if (!isPaid && !isIkram)
+                Container(
+                  width: 28, height: 28,
+                  margin: const EdgeInsets.only(right: _St.b12),
+                  decoration: BoxDecoration(
+                    color: isSelected ? vurgu : Colors.white,
+                    borderRadius: BorderRadius.circular(_St.yaricap),
+                    border: Border.all(color: isSelected ? vurgu : const Color(0xFF94A3B8), width: 2),
+                  ),
+                  child: isSelected ? Icon(Icons.check, color: _St.ustYazi(vurgu), size: 20) : null,
+                ),
+              // Miktar
+              Container(
+                width: 32, height: 32,
+                decoration: BoxDecoration(
+                  color: qtyBg,
+                  borderRadius: BorderRadius.circular(_St.yaricap),
+                ),
+                child: Center(child: Text('$qty', style: TextStyle(color: _St.ustYazi(qtyBg), fontWeight: FontWeight.bold, fontSize: _St.yaziS))),
               ),
+              const SizedBox(width: 10),
+              // Ürün adı (dar ekranda Bol/rozet adin altinda)
+              Expanded(
+                child: dar
+                    ? Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          adYazi,
+                          const SizedBox(height: 6),
+                          // alt satir: Bol / rozet solda, fiyat sagda; yan yana sigmazsa ALT ALTA ve SAGA yasli
+                          // (fiyat hicbir durumda sola dusmez — Fable 14 Ara)
+                          OverflowBar(
+                            alignment: MainAxisAlignment.spaceBetween,
+                            overflowAlignment: OverflowBarAlignment.end,
+                            spacing: 8,
+                            overflowSpacing: 6,
+                            children: [
+                              ekler.isNotEmpty ? Wrap(runSpacing: 6, crossAxisAlignment: WrapCrossAlignment.center, children: ekler) : const SizedBox.shrink(),
+                              fiyatYazi,
+                            ],
+                          ),
+                        ],
+                      )
+                    : adYazi,
+              ),
+              if (!dar) ...ekler,
+              if (!dar) fiyatYazi,
             ],
-          ),
+          );
+          }),
         ),
       ),
     );

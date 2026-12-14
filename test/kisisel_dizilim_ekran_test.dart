@@ -78,7 +78,7 @@ Future<void> barkodOkut(WidgetTester tester, String kod) async {
   }
 }
 
-Future<void> ekraniAc(WidgetTester tester, SahteApi api, {required VoidCallback onClose, Size boyut = const Size(1366, 768), String? anaRenk, bool gorselli = false, bool duzenleYetkisi = true}) async {
+Future<void> ekraniAc(WidgetTester tester, SahteApi api, {required VoidCallback onClose, Size boyut = const Size(1366, 768), String? anaRenk, bool gorselli = false, bool duzenleYetkisi = true, double yaziOlcek = 1.0}) async {
   if (!gercekYaziTipi) {
     // Roboto yuklenemediyse test yazi tipinin yol actigi (bu ozellikle ilgisiz) tasma hatalari testi dusurmesin.
     final eski = FlutterError.onError;
@@ -98,6 +98,8 @@ Future<void> ekraniAc(WidgetTester tester, SahteApi api, {required VoidCallback 
       return t;
     },
     child: MaterialApp(
+      // 14 Ara 2026: isletim sistemi yazi buyutmesi (Windows "metni buyut") benzetimi
+      builder: (c, w) => MediaQuery(data: MediaQuery.of(c).copyWith(textScaler: TextScaler.linear(yaziOlcek)), child: w!),
       home: AddItemModal(
         apiService: api,
         ticketId: 5,
@@ -911,6 +913,110 @@ void main() {
       expect(api.cagrilar.where((c) => yasak.any((y) => c.toString().contains(y))), isEmpty, reason: api.cagrilar.toString());
     });
 
+    // 14 Ara 2026 (Mustafa: "ekranlara gore responsive degil" — Green Chef kasasinda gorselli kartta ad
+    // gorunmuyordu, Parcali Odemede "Spagetti Romano" harf harf kiriliyordu).
+    // Kart: urun paneli = pencere - 720 (sabit yan paneller); 800 px'te panel ~80 px oldugundan kart testi
+    // 1024 / 1280 genislikte (Fable 14 Ara). Parcali Odeme 800x600'de de denenir.
+    for (final d in const [(Size(1024, 768), 1.0), (Size(1024, 768), 1.3), (Size(1280, 800), 1.25)]) {
+      testWidgets('gorselli kart ${d.$1.width.toInt()}x${d.$1.height.toInt()} yazi x${d.$2}: ad en az bir satir gorunur, tasma yok', (tester) async {
+        SharedPreferences.setMockInitialValues({});
+        final api = SahteApi();
+        for (final u in api.urunler) {
+          u['image'] = 'u${u['id']}.png';
+        }
+        await ekraniAc(tester, api, onClose: () {}, gorselli: true, boyut: d.$1, yaziOlcek: d.$2);
+        final adKutusu = tester.getSize(find.text('Mercimek'));
+        expect(adKutusu.height, greaterThanOrEqualTo(14 * d.$2 * 1.15 - 0.5), reason: 'ad ezilmis: $adKutusu');
+        // fiyat da kartin icinde ve adin ALTINDA
+        final kart = tester.getRect(find.ancestor(of: find.text('Mercimek'), matching: find.byType(InkWell)).first);
+        final ad = tester.getRect(find.text('Mercimek'));
+        expect(kart.contains(ad.topLeft) && kart.bottom >= ad.bottom, isTrue, reason: 'kart $kart ad $ad');
+        expect(ad.width, greaterThan(30), reason: 'ad: $ad');
+        final fiyat = tester.getRect(find.text('100 TL'));
+        expect(fiyat.top, greaterThanOrEqualTo(ad.bottom - 0.5), reason: 'fiyat adin altinda degil: ad $ad fiyat $fiyat');
+        expect(fiyat.bottom, lessThanOrEqualTo(kart.bottom + 0.5), reason: 'fiyat kartin disinda: kart $kart fiyat $fiyat');
+        expect(fiyat.height, greaterThanOrEqualTo(16 * d.$2), reason: 'fiyat ezilmis: $fiyat');
+        if (gercekYaziTipi) expect(tester.takeException(), isNull);
+      });
+
+    }
+    for (final d in const [(Size(1024, 768), 1.0), (Size(1024, 768), 1.3), (Size(800, 600), 1.25)]) {
+      testWidgets('Parcali Odeme ${d.$1.width.toInt()}x${d.$1.height.toInt()} yazi x${d.$2}: uzun ad harf harf kirilmaz, Bol ve rozet gorunur', (tester) async {
+        SharedPreferences.setMockInitialValues({});
+        final api = _PencereApi()..tekAdet = true..ilkAd = 'Spagetti Romano';
+        await ekraniAc(tester, api, onClose: () {}, boyut: d.$1, yaziOlcek: d.$2);
+        await tester.tap(find.text('Parçalı Ödeme'));
+        for (var i = 0; i < 10; i++) {
+          await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 20)));
+          await tester.pump(const Duration(milliseconds: 60));
+        }
+        final ad = tester.getSize(find.text('Spagetti Romano').last); // arkada adisyon panelinde de var; ustteki pencere
+        // en fazla 2 satir (eskiden 4 satira, hece hece kiriliyordu) ve en az ~"Spagetti" kadar genis
+        expect(ad.height, lessThanOrEqualTo(16 * d.$2 * 1.5 * 2 + 1), reason: 'ad: $ad'); // satir yuksekligi ~1.45
+        expect(ad.width, greaterThanOrEqualTo(16 * d.$2 * 4), reason: 'ad: $ad');
+        expect(find.text('Böl'), findsOneWidget);
+        expect(find.text('ÖDENMEDİ'), findsOneWidget);
+        // fiyat satirin SAG tarafinda (secimden once ve sonra; secilince ODENMEDI rozeti kalkar)
+        Finder satirF() => find.ancestor(of: find.text('Spagetti Romano').last, matching: find.byType(InkWell)).first;
+        Rect satir() => tester.getRect(satirF());
+        Rect fiyat() => tester.getRect(find.descendant(of: satirF(), matching: find.text('300.00 TL')));
+        expect(satir().right - fiyat().right, lessThan(40), reason: 'satir ${satir()} fiyat ${fiyat()}');
+        expect(api.cagrilar.where((c) => c.toString().contains('payItems') || c.toString().contains('closeTicket')), isEmpty);
+        if (gercekYaziTipi) expect(tester.takeException(), isNull);
+      });
+
+      testWidgets('Parcali Odeme ${d.$1.width.toInt()}x${d.$1.height.toInt()} yazi x${d.$2}: Bol\'suz satir SECILINCE fiyat saga yasli kalir', (tester) async {
+        SharedPreferences.setMockInitialValues({});
+        final api = _PencereApi()..ilkAd = 'Spagetti Romano'; // 2 adet: Bol yok, secilince rozet de kalkar -> alt satirda yalniz fiyat
+        await ekraniAc(tester, api, onClose: () {}, boyut: d.$1, yaziOlcek: d.$2);
+        await tester.tap(find.text('Parçalı Ödeme'));
+        for (var i = 0; i < 10; i++) {
+          await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 20)));
+          await tester.pump(const Duration(milliseconds: 60));
+        }
+        Finder satirF() => find.ancestor(of: find.text('Spagetti Romano').last, matching: find.byType(InkWell)).first;
+        Rect fiyat() => tester.getRect(find.descendant(of: satirF(), matching: find.text('600.00 TL')));
+        await tester.tap(find.text('Spagetti Romano').last);
+        await tester.pump(const Duration(milliseconds: 100));
+        expect(find.text('ÖDENMEDİ'), findsNothing);
+        final s = tester.getRect(satirF());
+        expect(s.right - fiyat().right, lessThan(40), reason: 'secili: satir $s fiyat ${fiyat()}');
+        expect(api.cagrilar.where((c) => c.toString().contains('payItems') || c.toString().contains('closeTicket')), isEmpty);
+        if (gercekYaziTipi) expect(tester.takeException(), isNull);
+      });
+    }
+
+    testWidgets('14 Ara: 1366x768 genis ekranda kart yukseklikleri ve tek satirlik Parcali Odeme satiri ESKISIYLE AYNI', (tester) async {
+      SharedPreferences.setMockInitialValues({});
+      // gorselsiz kart: eski oran 1.5
+      await ekraniAc(tester, SahteApi(), onClose: () {});
+      final k1 = tester.getSize(find.ancestor(of: find.text('Mercimek'), matching: find.byType(InkWell)).first);
+      expect((k1.height - k1.width / 1.5).abs(), lessThan(1.0), reason: 'gorselsiz $k1');
+      await tester.pumpWidget(const SizedBox());
+      // gorselli kart: eski oran 0.85
+      final api = SahteApi();
+      for (final u in api.urunler) {
+        u['image'] = 'u${u['id']}.png';
+      }
+      await ekraniAc(tester, api, onClose: () {}, gorselli: true);
+      final k2 = tester.getSize(find.ancestor(of: find.text('Mercimek'), matching: find.byType(InkWell)).first);
+      expect((k2.height - k2.width / 0.85).abs(), lessThan(1.0), reason: 'gorselli $k2');
+      await tester.pumpWidget(const SizedBox());
+      // Parcali Odeme: Bol, rozet ve fiyat adla AYNI satirda
+      final api2 = _PencereApi()..tekAdet = true..ilkAd = 'Spagetti Romano';
+      await ekraniAc(tester, api2, onClose: () {});
+      await tester.tap(find.text('Parçalı Ödeme'));
+      for (var i = 0; i < 10; i++) {
+        await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 20)));
+        await tester.pump(const Duration(milliseconds: 60));
+      }
+      final ad = tester.getRect(find.text('Spagetti Romano').last);
+      final bol = tester.getRect(find.text('Böl'));
+      expect((ad.center.dy - bol.center.dy).abs(), lessThan(4), reason: 'ad $ad bol $bol');
+      expect(bol.left, greaterThan(ad.right), reason: 'ad $ad bol $bol');
+      if (gercekYaziTipi) expect(tester.takeException(), isNull);
+    });
+
     testWidgets('Bol penceresi: 1 adetlik satirda acilir, tasma yok, vazgecince bolme cagrilmaz', (tester) async {
       SharedPreferences.setMockInitialValues({});
       final api = _PencereApi()..tekAdet = true;
@@ -941,10 +1047,12 @@ void main() {
 
 class _PencereApi extends _KalemliApi {
   bool tekAdet = false;
+  String? ilkAd; // 14 Ara 2026: dar satir testi icin uzun urun adi
   @override
   Future<Map<String, dynamic>?> getTableTicket(int tableId) async {
     final t = await super.getTableTicket(tableId);
     if (tekAdet) ((t!['ticket'] as Map)['items'] as List)[0]['quantity'] = 1;
+    if (ilkAd != null) ((t!['ticket'] as Map)['items'] as List)[0]['product_name'] = ilkAd;
     return t;
   }
 

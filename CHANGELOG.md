@@ -1,5 +1,11 @@
 # SyncResto POS - Changelog & Yapılanlar
 
+## v1.7.16+78 (14 Aralık 2026)
+
+### Ekran düzeni
+- **Görselli ürün kartı**: ekran ölçeği / yazı büyütmesi açık kasalarda ürün adı artık ezilmiyor; kart yüksekliği yazının ihtiyacına göre hesaplanıyor.
+- **Parçalı Ödeme satırı**: dar ekranda ürün adı harf harf kırılmıyor; ad üstte, parça/Böl/rozet ve fiyat altta (fiyat hep sağda). Geniş ekran değişmedi.
+
 ## v1.7.14+76 (1 Aralık 2026)
 
 ### Parçalı ödeme

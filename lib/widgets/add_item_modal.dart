@@ -4019,8 +4019,8 @@ class _AddItemModalState extends State<AddItemModal> {
         try { await _sendToKitchenSilent(); } catch (_) {}
         // 2. Adisyon fişi yazdır (varsayılan yazıcıya)
         try { await _printTicket(); } catch (_) {}
-        // 3. Salon özet fişi (salon yazıcısı tanımlıysa)
-        try { await _printSummaryReceipt(paymentMethod); } catch (_) {}
+        // 3. (15 Ara 2026, Mustafa) ODEME FISI YALNIZ KASADAN: odemeli "SIPARIS OZETI" salon ozet
+        //    yazicisina (ABIYER/mutfak) artik basilmaz. Mutfaga gonderimdeki urun ozeti etkilenmez.
       }
 
       // COMBO OFFLINE: offline kapanista combo+manuel indirimi gecir (backend yok). Online'da backend
@@ -4257,52 +4257,6 @@ class _AddItemModalState extends State<AddItemModal> {
       return;
     }
     widget.onClose();
-  }
-
-  Future<void> _printSummaryReceipt(String paymentMethod) async {
-    print('[AddItemModal] _printSummaryReceipt: printerService=${widget.printerService != null}, section=${widget.section}');
-    if (widget.printerService == null || widget.section == null) {
-      print('[AddItemModal] SKIP: printerService veya section null');
-      return;
-    }
-    final summaryPrinterId = widget.section!['summary_printer_id'];
-    print('[AddItemModal] summaryPrinterId=$summaryPrinterId');
-    if (summaryPrinterId == null) {
-      print('[AddItemModal] SKIP: summaryPrinterId null');
-      return;
-    }
-    try {
-      final printers = await widget.apiService.getPrinters();
-      final targetId = summaryPrinterId is String ? int.tryParse(summaryPrinterId) : summaryPrinterId;
-      final printer = printers.firstWhere(
-        (p) {
-          final pid = p['id'] is String ? int.tryParse(p['id']) : p['id'];
-          return pid == targetId;
-        },
-        orElse: () => <String, dynamic>{},
-      );
-      if (printer.isEmpty) return;
-      final ip = (printer['ip'] ?? printer['ip_address']) as String?;
-      final port = (printer['port'] as num?)?.toInt() ?? 9100;
-      if (ip == null || ip.isEmpty) return;
-      final brandName = Provider.of<ThemeProvider>(context, listen: false).brandName;
-
-      // Ticket bilgisini çek
-      final ticketData = await widget.apiService.getTableTicket(widget.tableId);
-      if (ticketData == null) return;
-      final ticket = ticketData['ticket'] as Map<String, dynamic>?;
-      if (ticket == null) return;
-
-      await widget.printerService!.printClosingReceipt(
-        ticket: ZayiKurallari.fisIcinSuz(Map<String, dynamic>.from(ticket)), // 1.7.13: zayi kalemi basilmaz
-        table: widget.table ?? {},
-        waiterName: widget.waiter?['name'] ?? '',
-        paymentMethod: paymentMethod,
-        targetIp: ip,
-        targetPort: port,
-        brandName: brandName,
-      );
-    } catch (_) {}
   }
 
   /// Parçalı ödeme popup

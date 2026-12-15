@@ -5108,6 +5108,27 @@ class LocalDbService {
     }
   }
 
+  /// 15 Ara 2026 (Mustafa: "odeme fisi yalniz kasadan"): kapanista odemeli "SIPARIS OZETI"
+  /// (print_type='closing') salon ozet yazicisina artik BASILMIYOR, yeni 'closing' isi uretilmiyor.
+  /// Guncellemeden ONCE kuyruga dusmus 'closing' isleri (her durumda: pending/failed/takili printing)
+  /// ABIYER/mutfaktan cikmasin diye silinir. Durum filtresi YOK (Fable): takili 'printing' satiri
+  /// resetStalePrintingJobs ile pending'e donup basilmasin. Yalniz 'closing'; mutfak/adisyon DOKUNULMAZ.
+  /// Hata -> sessiz (kuyruk durmaz).
+  Future<int> odemeliOzetKuyrugunuTemizle() async {
+    try {
+      final n = await odemeliOzetSil(await database);
+      if (n > 0) print('[LocalDb] $n eski odemeli ozet fis isi kuyruktan silindi');
+      return n;
+    } catch (e) {
+      print('[LocalDb] odemeli ozet kuyruk temizligi atlandi: $e');
+      return 0;
+    }
+  }
+
+  /// Test edilebilir cekirdek (yalniz print_type='closing' satirlarini siler).
+  static Future<int> odemeliOzetSil(DatabaseExecutor db) =>
+      db.delete('print_queue', where: "print_type = 'closing'");
+
   // Tamamlanmış eski işleri temizle (1 saatten eski)
   Future<void> cleanupCompletedPrintJobs() async {
     final db = await database;

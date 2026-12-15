@@ -211,8 +211,9 @@ class _TicketModalState extends State<TicketModal> {
         waiterId: _waiterId,
       );
 
-      // Salonun summary_printer_id'si varsa özet fiş yazdır
-      await _printSummaryReceipt(paymentMethod);
+      // 15 Ara 2026 (Mustafa): ODEME FISI YALNIZ KASADAN. Kapanista odemeli "SIPARIS OZETI"
+      // salon ozet yazicisina (ABIYER/mutfak) artik BASILMAZ. summary_printer_id mutfaga
+      // gonderimdeki urun ozeti icin kullanilmaya devam eder (api_service / sunucu printers.js).
 
       _showSuccess('Hesap kapatildi');
       widget.onClose();
@@ -221,7 +222,7 @@ class _TicketModalState extends State<TicketModal> {
     }
   }
 
-  /// Yazdır ve Kapat - Mutfağa gönder + Özet fiş + Hesap kapat (tek butonla)
+  /// Yazdır ve Kapat - Mutfağa gönder + Adisyon fişi (kasa) + Hesap kapat (tek butonla)
   Future<void> _printAndCloseTicket(String paymentMethod) async {
     if (_ticket == null) return;
 
@@ -233,7 +234,7 @@ class _TicketModalState extends State<TicketModal> {
         content: Text(
           '${paymentMethod == 'cash' ? 'Nakit' : 'Kredi Karti'} ile hesap kapatilacak.\n\n'
           '• Mutfaga siparis gonderilecek\n'
-          '• Ozet fis yazdirilacak\n'
+          '• Adisyon fisi kasaya yazdirilacak\n'
           '• Hesap kapatilacak\n\n'
           'Devam edilsin mi?',
           style: const TextStyle(fontSize: 16),
@@ -265,11 +266,13 @@ class _TicketModalState extends State<TicketModal> {
         print('[TicketModal] Mutfak gonderim hatasi (devam ediliyor): $e');
       }
 
-      // 2. Özet fiş yazdır - hata olsa da devam et
+      // 2. Adisyon fisi KASAYA - hata olsa da devam et. 15 Ara 2026 (Mustafa): odeme fisi
+      // yalniz kasadan; eskiden burada odemeli ozet fis salon ozet yazicisina (mutfak) gidiyordu.
+      // Yazici ayarsizsa ayar ekrani ACILMAZ (kapanis akisi bolunmesin), sessizce atlanir.
       try {
-        await _printSummaryReceipt(paymentMethod);
+        if (widget.printerService.isConfigured) await _printTicket();
       } catch (e) {
-        print('[TicketModal] Ozet fis hatasi (devam ediliyor): $e');
+        print('[TicketModal] Adisyon fisi hatasi (devam ediliyor): $e');
       }
 
       // 3. Hesabı kapat
@@ -495,79 +498,6 @@ class _TicketModalState extends State<TicketModal> {
         'Mutfak fisi (silent) exception: $e',
         details: {'ticket_id': _safeInt(_ticket?['id'])},
       );
-    }
-  }
-
-  /// Salonun summary_printer_id'sine göre özet fiş yazdırır
-  Future<void> _printSummaryReceipt(String paymentMethod) async {
-    print('[TicketModal] ========== OZET FIS BASLADI ==========');
-    print('[TicketModal] section: ${widget.section}');
-    print('[TicketModal] ticket: $_ticket');
-
-    if (widget.section == null || widget.section!.isEmpty) {
-      print('[TicketModal] Section null veya bos, ozet fis atlanacak');
-      return;
-    }
-
-    final summaryPrinterId = widget.section!['summary_printer_id'];
-    print('[TicketModal] summary_printer_id: $summaryPrinterId (type: ${summaryPrinterId.runtimeType})');
-
-    if (summaryPrinterId == null) {
-      print('[TicketModal] Salon icin ozet fis yazicisi tanimli degil');
-      return;
-    }
-
-    try {
-      // Yazıcı bilgilerini al
-      print('[TicketModal] Yazicilar aliniyor...');
-      final printers = await widget.apiService.getPrinters();
-      print('[TicketModal] ${printers.length} yazici bulundu');
-
-      // ID karşılaştırması - int veya string olabilir
-      final targetId = summaryPrinterId is String ? int.tryParse(summaryPrinterId) : summaryPrinterId;
-      final printer = printers.firstWhere(
-        (p) {
-          final printerId = p['id'] is String ? int.tryParse(p['id']) : p['id'];
-          return printerId == targetId;
-        },
-        orElse: () => <String, dynamic>{},
-      );
-
-      if (printer.isEmpty) {
-        print('[TicketModal] Yazici bulunamadi: $summaryPrinterId (targetId: $targetId)');
-        print('[TicketModal] Mevcut yazicilar: ${printers.map((p) => '${p['id']}:${p['name']}').toList()}');
-        return;
-      }
-
-      // getPrinters() 'ip' key'i döndürüyor, 'ip_address' değil
-      final ip = (printer['ip'] ?? printer['ip_address']) as String?;
-      final port = (printer['port'] as num?)?.toInt() ?? 9100;
-      print('[TicketModal] Yazici bulundu: ${printer['name']} - $ip:$port');
-
-      if (ip == null || ip.isEmpty) {
-        print('[TicketModal] Yazici IP adresi bos');
-        return;
-      }
-
-      // Brand name'i ThemeProvider'dan al
-      final brandName = Provider.of<ThemeProvider>(context, listen: false).brandName;
-
-      // Özet fiş yazdır
-      print('[TicketModal] Ozet fis yazdiriliyor: $ip:$port, brand: $brandName');
-      final success = await widget.printerService.printClosingReceipt(
-        ticket: ZayiKurallari.fisIcinSuz(Map<String, dynamic>.from(_ticket!)), // 1.7.13: zayi kalemi basilmaz
-        table: widget.table,
-        waiterName: widget.waiter['name'] ?? 'Garson',
-        paymentMethod: paymentMethod,
-        targetIp: ip,
-        targetPort: port,
-        brandName: brandName,
-      );
-      print('[TicketModal] Ozet fis sonuc: $success');
-    } catch (e, stack) {
-      print('[TicketModal] Ozet fis yazdirma hatasi: $e');
-      print('[TicketModal] Stack: $stack');
-      // Hata olsa da hesap kapatmayı engelleme
     }
   }
 

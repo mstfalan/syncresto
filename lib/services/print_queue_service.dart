@@ -45,6 +45,8 @@ class PrintQueueService {
     _isProcessing = true;
 
     try {
+      // 15 Ara 2026: eski odemeli ozet fis (closing) isleri basilmadan once silinir (yalniz kasa kurali).
+      await _localDb.odemeliOzetKuyrugunuTemizle();
       final pendingJobs = await _localDb.getPendingPrintJobs();
 
       if (pendingJobs.isEmpty) {
@@ -89,6 +91,7 @@ class PrintQueueService {
 
   /// Manuel olarak tüm bekleyen işleri tekrar dene
   Future<int> retryAllPending() async {
+    await _localDb.odemeliOzetKuyrugunuTemizle(); // 15 Ara 2026: yalniz kasa kurali
     final pendingJobs = await _localDb.getPendingPrintJobs();
     int successCount = 0;
 
@@ -108,6 +111,8 @@ class PrintQueueService {
   Future<bool> retryJob(int jobId) async {
     // Önce job'u sıfırla (retry_count = 0, status = pending).
     // 6 Eyl 2026 (Fable K-1): iş şu an 'printing' ise (arka plan gönderiyor) sıfırlanmaz → BASMA.
+    // 15 Ara 2026: odemeli ozet (closing) isi ise once silinir -> reset 0 satir -> BASILMAZ.
+    await _localDb.odemeliOzetKuyrugunuTemizle();
     final reset = await _localDb.resetPrintJob(jobId);
     if (!reset) {
       print('[PrintQueue] Job $jobId su an gonderiliyor (printing) — manuel tekrar atlandi');

@@ -5835,7 +5835,34 @@ class _AddItemModalState extends State<AddItemModal> {
     if (_ticketInfo == null) return 0;
     final d = _ticketInfo!['discount_amount'] ?? _ticketInfo!['discount'];
     if (d == null) return 0;
-    return d is num ? d.toDouble() : double.tryParse(d.toString()) ?? 0;
+    final ham = d is num ? d.toDouble() : double.tryParse(d.toString()) ?? 0;
+    // 21 Ara 2026 (Mustafa: "indirim uyguladim, urunu sildim, indirim kaliyor"): indirim kalan kalemlere gore
+    // gosterilir — sunucunun _yuzdeIndirimiYenidenOlcekle kuraliyla ayni. Yuzde (kurumsuz) -> oran x (ara toplam - ikram);
+    // elle tutar -> girilen tutar (manual_tutar) ile kalan taban'in kucugu; her durumda taban asilmaz. Cevrimdisinda da
+    // ayni sonuc (sunucu yaniti gelince zaten ayni deger yazili olur).
+    if (ham <= 0 && _ticketInfo!['discount_breakdown'] == null && _ticketInfo!['discount_percent'] == null) return 0;
+    final taban = (_ticketSubtotal - _ikramTotal) < 0 ? 0.0 : (_ticketSubtotal - _ikramTotal);
+    Map? bd;
+    try {
+      final b = _ticketInfo!['discount_breakdown'];
+      final c = b is String && b.trim().isNotEmpty ? jsonDecode(b) : b;
+      if (c is Map) bd = c;
+    } catch (_) {}
+    final kurum = bd != null && (bd['agreement'] == true || bd['agreement_max'] != null || bd['agreement_min'] != null ||
+        bd['agreement_haric'] != null || bd['agreement_tutar'] != null);
+    double sonuc = ham;
+    if (!kurum) {
+      final oran = LocalDbService.indirimOrani(bd) ?? _safeDouble(_ticketInfo!['discount_percent']);
+      final tip = (_ticketInfo!['discount_type'] ?? '').toString();
+      final mt = bd == null ? 0.0 : _safeDouble(bd['manual_tutar']);
+      if (oran > 0 && (tip == 'percentage' || tip == 'percent')) {
+        sonuc = ((taban * oran / 100) * 100).roundToDouble() / 100;
+      } else if (mt > 0) {
+        sonuc = mt;
+      }
+    }
+    if (sonuc > taban) sonuc = taban;
+    return sonuc < 0 ? 0 : sonuc;
   }
 
   String? get _ticketDiscountType => _ticketInfo?['discount_type']?.toString();

@@ -2050,10 +2050,11 @@ class ApiService {
     required String ad,
     required String baslangic,
     required String bitis,
+    bool zorla = false, // 21 Ara 2026: cakisma uyarisina ragmen olustur (kasiyer onayladi)
   }) async {
     try {
       final r = await _dio.post('/api/pos/tables/$tableId/reservation',
-          data: {'waiter_id': waiterId, 'ad': ad, 'baslangic': baslangic, 'bitis': bitis});
+          data: {'waiter_id': waiterId, 'ad': ad, 'baslangic': baslangic, 'bitis': bitis, if (zorla) 'zorla': true});
       return Map<String, dynamic>.from(r.data);
     } catch (e) {
       return _rezervasyonHatasi(e);
@@ -2073,7 +2074,9 @@ class ApiService {
     print('[API] rezervasyon error: $e');
     if (e is DioException) {
       final govde = e.response?.data;
-      if (govde is Map && govde['error'] != null) return {'success': false, 'error': govde['error'].toString()};
+      if (govde is Map && govde['error'] != null) {
+        return {'success': false, 'error': govde['error'].toString(), if (govde['cakisma'] is Map) 'cakisma': govde['cakisma']};
+      }
     }
     return {'success': false, 'error': 'Bağlantı hatası, tekrar deneyin'};
   }

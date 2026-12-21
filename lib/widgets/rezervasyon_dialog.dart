@@ -65,6 +65,7 @@ Future<OlusanRezervasyon?> rezervasyonOlusturDialog(
   TimeOfDay bit = TimeOfDay(hour: (simdi.hour + 2) % 24, minute: simdi.minute);
   String? hata;
   bool gonderiliyor = false;
+  bool cakismaOnayi = false; // 21 Ara 2026: sunucu cakisma bildirdi -> ikinci basista "yine de olustur"
   int? yeniId;
 
   final sonuc = await showDialog<bool>(
@@ -85,6 +86,7 @@ Future<OlusanRezervasyon?> rezervasyonOlusturDialog(
             bit = s;
           }
           hata = null;
+          cakismaOnayi = false; // saat degisti -> cakisma yeniden denetlensin
         });
       }
 
@@ -123,12 +125,20 @@ Future<OlusanRezervasyon?> rezervasyonOlusturDialog(
           hata = null;
         });
         final r = await api.createReservation(
-            tableId: tableId, waiterId: waiterId, ad: ad, baslangic: _saatMetni(bas), bitis: _saatMetni(bit));
+            tableId: tableId, waiterId: waiterId, ad: ad, baslangic: _saatMetni(bas), bitis: _saatMetni(bit), zorla: cakismaOnayi);
         if (!ctx.mounted) return;
         if (r['success'] == true) {
           final v = r['id'];
           yeniId = v is num ? v.toInt() : int.tryParse(v?.toString() ?? '');
           Navigator.of(ctx).pop(true);
+        } else if (r['cakisma'] is Map && !cakismaOnayi) {
+          final c = r['cakisma'] as Map;
+          setSt(() {
+            gonderiliyor = false;
+            cakismaOnayi = true;
+            hata = 'Bu masada saatleri çakışan rezervasyon var: ${c['ad'] ?? ''} (${c['saat'] ?? ''}). '
+                'Yine de oluşturmak için "Yine de oluştur"a basın.';
+          });
         } else {
           setSt(() {
             gonderiliyor = false;
@@ -187,7 +197,7 @@ Future<OlusanRezervasyon?> rezervasyonOlusturDialog(
             onPressed: gonderiliyor ? null : kaydet,
             child: gonderiliyor
                 ? const SizedBox(width: 18, height: 18, child: CircularProgressIndicator(strokeWidth: 2, color: Colors.white))
-                : const Text('Kaydet'),
+                : Text(cakismaOnayi ? 'Yine de oluştur' : 'Kaydet'),
           ),
         ],
       );

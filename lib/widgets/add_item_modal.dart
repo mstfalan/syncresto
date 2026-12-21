@@ -10,6 +10,7 @@ import 'package:provider/provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import '../services/api_service.dart';
 import '../services/indirim_yetkisi.dart';
+import '../services/parcali_indirim.dart';
 import '../services/quick_sale_rules.dart'; // 8 Eyl 2026: gizli hizli-satis masalari secicilerde gorunmez
 import '../services/ikram_rules.dart';
 import '../services/zayi_kurallari.dart'; // 1.7.13 ZAYI
@@ -4095,7 +4096,7 @@ class _AddItemModalState extends State<AddItemModal> {
       builder: (ctx) => AlertDialog(
         title: const Text('Hesap Kapat', style: TextStyle(fontSize: _St.yaziL)),
         // 1 Ara 2026: indirim SON odemede duser -> onay metni tahsil edilecek tutari gosterir (yalniz gosterim)
-        content: Text('${unpaidIds.length} ürün ${() { final k = unpaidTotal - (_ticketDiscount + _comboDiscount); return k < 0.005 ? 0.0 : k; }().toStringAsFixed(2)} TL $label ile ödenecek ve hesap kapatılacak.${(_ticketDiscount + _comboDiscount) > 0 ? '\n(Ürünler ${unpaidTotal.toStringAsFixed(2)} TL, indirim -${(_ticketDiscount + _comboDiscount).toStringAsFixed(2)} TL)' : ''}\n\nDevam edilsin mi?', style: const TextStyle(fontSize: _St.yaziM)),
+        content: Text('${unpaidIds.length} ürün ${() { final k = unpaidTotal - _kalanIndirimAna; return k < 0.005 ? 0.0 : k; }().toStringAsFixed(2)} TL $label ile ödenecek ve hesap kapatılacak.${_kalanIndirimAna > 0 ? '\n(Ürünler ${unpaidTotal.toStringAsFixed(2)} TL, indirim -${_kalanIndirimAna.toStringAsFixed(2)} TL)' : ''}\n\nDevam edilsin mi?', style: const TextStyle(fontSize: _St.yaziM)),
         actionsAlignment: MainAxisAlignment.spaceEvenly,
         actionsPadding: const EdgeInsets.fromLTRB(16, 0, 16, 16),
         actions: [
@@ -5963,7 +5964,12 @@ class _AddItemModalState extends State<AddItemModal> {
         _showError('İndirim kaldırılamadı: ${ks['error'] ?? 'bilinmeyen hata'}');
         return;
       }
-      _showSuccess('İndirim kaldırıldı');
+      // 21 Ara 2026 (Fable 2. tur D-3): parcali odemede odenmis urunlere verilmis indirim payi geri alinamaz —
+      // sunucu indirimi o paya kadar birakir (discount_amount > 0 doner).
+      final kalanInd = _safeDouble(ks['discount_amount'] ?? (ks['ticket'] is Map ? (ks['ticket'] as Map)['discount'] : null));
+      _showSuccess(kalanInd > 0.005
+          ? 'İndirim kaldırıldı. Ödenmiş ürünlere verilen ${kalanInd.toStringAsFixed(2)} TL indirim payı geri alınamaz.'
+          : 'İndirim kaldırıldı');
       await _loadTicketItems();
       return;
     }
@@ -6110,7 +6116,8 @@ class _AddItemModalState extends State<AddItemModal> {
       if (item['status'] == 'cancelled') continue;
       if (item['is_ikram'] == true || item['is_ikram'] == 1) continue;
       if (item['payment_status'] == 'paid') {
-        t += _safeDouble(item['unit_price']) * _safeDouble(item['quantity'], 1);
+        // 21 Ara 2026: odenmis kalemden tahsil edilen = deger - o odemede alinan indirim payi (sunucu K2 ile ayni)
+        t += _safeDouble(item['unit_price']) * _safeDouble(item['quantity'], 1) - _safeDouble(item['paid_discount']);
       } else {
         odenmemisVar = true;
       }
@@ -6118,12 +6125,25 @@ class _AddItemModalState extends State<AddItemModal> {
     return odenmemisVar ? t : 0;
   }
 
+  /// 21 Ara 2026: henuz dusulmemis indirim = adisyon indirimi + combo - odenmis kalemlere verilmis paylar (Fable:
+  /// parcali odemeden sonra "Ode ve Kapat" onayi indirimin tamamini yeniden dusmesin).
+  double get _kalanIndirimAna {
+    double pay = 0;
+    for (final item in _ticketItems) {
+      if (item['status'] == 'cancelled') continue;
+      if (item['payment_status'] == 'paid') pay += _safeDouble(item['paid_discount']);
+    }
+    final k = _ticketDiscount + _comboDiscount - pay;
+    return k > 0 ? k : 0;
+  }
+
   double get _paidTotal {
     double total = 0;
     for (var item in _ticketItems) {
       if (item['status'] == 'cancelled') continue;
       if (item['payment_status'] == 'paid') {
-        total += _safeDouble(item['unit_price']) * _safeDouble(item['quantity'], 1);
+        // 21 Ara 2026: tahsil edilen (indirim payi dusulmus) — "Kalan" = toplam - odenen dogru kalsin
+        total += _safeDouble(item['unit_price']) * _safeDouble(item['quantity'], 1) - _safeDouble(item['paid_discount']);
       }
     }
     return total;
@@ -6207,6 +6227,15 @@ class _AddItemModalState extends State<AddItemModal> {
     if (sonuc > taban) sonuc = taban;
     final tavan = taban - combo - _indirimOdenenTutar;
     if (sonuc > tavan) sonuc = ((tavan < 0 ? 0.0 : tavan) * 100).roundToDouble() / 100;
+    // 21 Ara 2026 (Fable 2. tur D-2, sunucu _indirimSinirlari.taban ile ayni): odenmis kalemlere verilmis indirim
+    // paylari geri alinamaz -> adisyon indirimi (Σpay - combo)'nun altina inmez.
+    double odenmisPay = 0;
+    for (final item in _ticketItems) {
+      if (item['status'] == 'cancelled') continue;
+      if (item['payment_status'] == 'paid') odenmisPay += _safeDouble(item['paid_discount']);
+    }
+    final altSinir = odenmisPay - combo;
+    if (sonuc < altSinir) sonuc = (altSinir * 100).roundToDouble() / 100;
     return sonuc < 0 ? 0 : sonuc;
   }
 
@@ -8436,8 +8465,9 @@ class _PartialPaymentDialog extends StatefulWidget {
   final VoidCallback? onItemsChanged;
   // 28 Eki 2026 BOL: pencere listesini SUNUCUDAN tazele (aktif kalemleri doner; null = tazelenemedi).
   final Future<List<dynamic>?> Function()? reloadItems;
-  // 1 Ara 2026: adisyon indirimi (manuel + combo). Kalem odemeleri tam fiyat; indirim SON odemede duser
-  // (sunucu close() final_total'dan dusuyor, posOdemeDagilimi farki kapanis yontemine yaziyor). Yalniz GOSTERIM.
+  // Adisyon indirimi (manuel/kampanya/kurum + combo). 21 Ara 2026: her kalem odemesi secilen kalemlerin degeri
+  // oraninda bu indirimden PAY alir (sunucu payItems ayni hesabi kalem satirina yazar: paid_discount), son odeme
+  // kalani tamamlar (ParcaliIndirim). Eskiden kalemler tam fiyattan alinip indirimin tamami son odemede dusuyordu.
   final double kapanisIndirimi;
 
   const _PartialPaymentDialog({
@@ -8496,15 +8526,36 @@ class _PartialPaymentDialogState extends State<_PartialPaymentDialog> {
     return true;
   }
 
-  /// Son odemede dusulecek indirim (secili tutari asamaz).
-  double get _sonOdemeIndirimi {
-    if (!_sonOdeme || widget.kapanisIndirimi <= 0) return 0;
-    return widget.kapanisIndirimi > _selectedTotal ? _selectedTotal : widget.kapanisIndirimi;
+  /// Daha once odenmis kalemlere yazilmis indirim paylari (sunucu paid_discount; cevrimdisinda yerel hesap).
+  double get _odenmisPay {
+    double t = 0;
+    for (final item in _items) {
+      if (item['payment_status'] == 'paid') t += _safeDouble(item['paid_discount']);
+    }
+    return t;
   }
 
-  /// Ekranda gosterilen "Kalan": odenmemis toplam - indirim (ekran alt ozetiyle ayni anlam).
+  List<({int id, double deger})> get _odenmemisKalemler => [
+        for (final item in _items)
+          if (item['payment_status'] != 'paid' && !IkramRules.kalemIkramMi(item) && item['id'] is int)
+            (id: item['id'] as int, deger: _safeDouble(item['unit_price']) * _safeDouble(item['quantity'], 1)),
+      ];
+
+  ({double pay, Map<int, double> paylar}) get _seciliPayHesabi =>
+      ParcaliIndirim.hesapla(widget.kapanisIndirimi, _odenmisPay, _odenmemisKalemler, _selectedIds);
+
+  /// Secili kalemlerin odemesinde dusulecek indirim payi (adi eski: artik her odemede, yalniz sonda degil).
+  double get _sonOdemeIndirimi => widget.kapanisIndirimi > 0 ? _seciliPayHesabi.pay : 0;
+
+  /// Henuz dusulmemis indirim (adisyon indirimi - odenmis paylar).
+  double get _kalanIndirim {
+    final k = widget.kapanisIndirimi - _odenmisPay;
+    return k > 0 ? k : 0;
+  }
+
+  /// Ekranda gosterilen "Kalan": odenmemis toplam - henuz dusulmemis indirim.
   double get _kalanGosterim {
-    final k = _totalAmount - (widget.kapanisIndirimi > 0 ? widget.kapanisIndirimi : 0);
+    final k = _totalAmount - _kalanIndirim;
     return k < 0.005 ? 0 : k;
   }
 
@@ -8553,6 +8604,7 @@ class _PartialPaymentDialogState extends State<_PartialPaymentDialog> {
     setState(() => _isProcessing = true);
 
     try {
+      final yerelPaylar = _seciliPayHesabi.paylar; // cevrimdisi yanit pay dondurmezse ekranda bu kullanilir
       final result = await widget.apiService.payItems(
         ticketId: widget.ticketId,
         itemIds: _selectedIds.toList(),
@@ -8560,11 +8612,21 @@ class _PartialPaymentDialogState extends State<_PartialPaymentDialog> {
       );
 
       if (result['success'] == true) {
+        // 21 Ara 2026: sunucunun yazdigi indirim paylari (paid_items) — yoksa ayni hesabin yerel sonucu
+        final sunucuPay = <int, double>{};
+        if (result['paid_items'] is List) {
+          for (final x in (result['paid_items'] as List).whereType<Map>()) {
+            final id = (x['id'] as num?)?.toInt();
+            if (id != null) sunucuPay[id] = _safeDouble(x['paid_discount']);
+          }
+        }
         // Ödenen ürünleri güncelle
         for (var item in _items) {
           if (_selectedIds.contains(item['id'])) {
             item['payment_status'] = 'paid';
             item['payment_method'] = paymentMethod;
+            final id = item['id'] as int;
+            item['paid_discount'] = result['paid_items'] is List ? (sunucuPay[id] ?? 0.0) : (yerelPaylar[id] ?? 0.0);
           }
         }
         _selectedIds.clear();
@@ -8719,7 +8781,7 @@ class _PartialPaymentDialogState extends State<_PartialPaymentDialog> {
       builder: (ctx) => AlertDialog(
         title: const Text('Adisyon Kapat', style: TextStyle(fontSize: _St.yaziL)),
         // 1 Ara 2026: indirim SON odemede duser -> onay metni tahsil edilecek tutari gosterir (yalniz gosterim)
-        content: Text('${unpaidIds.length} ürün ${() { final k = unpaidTotal - widget.kapanisIndirimi; return k < 0.005 ? 0.0 : k; }().toStringAsFixed(2)} TL $label ile ödenecek ve adisyon kapatılacak.${widget.kapanisIndirimi > 0 ? '\n(Ürünler ${unpaidTotal.toStringAsFixed(2)} TL, indirim -${widget.kapanisIndirimi.toStringAsFixed(2)} TL)' : ''}\n\nDevam edilsin mi?', style: const TextStyle(fontSize: _St.yaziM)),
+        content: Text('${unpaidIds.length} ürün ${() { final k = unpaidTotal - _kalanIndirim; return k < 0.005 ? 0.0 : k; }().toStringAsFixed(2)} TL $label ile ödenecek ve adisyon kapatılacak.${_kalanIndirim > 0 ? '\n(Ürünler ${unpaidTotal.toStringAsFixed(2)} TL, indirim -${_kalanIndirim.toStringAsFixed(2)} TL)' : ''}\n\nDevam edilsin mi?', style: const TextStyle(fontSize: _St.yaziM)),
         actionsAlignment: MainAxisAlignment.spaceEvenly,
         actionsPadding: const EdgeInsets.fromLTRB(16, 0, 16, 16),
         actions: [

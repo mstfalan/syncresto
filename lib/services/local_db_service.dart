@@ -159,6 +159,20 @@ class LocalDbService {
   /// local_tickets.discount_percent (sunucu discount_breakdown.manual_percent aynasi; cevrimdisi zayide
   /// yuzde indirimi yeniden hesaplamak icin; NULL = oran bilinmiyor), cached_zayi_reasons.
   /// v25 ile ayni desen: idempotent, dogrulanir; eksikse FIRLATIR (surum 25 korunur). Satir silinmez/degismez.
+  /// v27 gecisi (21 Ara 2026) — PARCALI ODEMEDE INDIRIM PAYI: local_ticket_items.paid_discount (sunucu aynasi;
+  /// NULL = pay yok). Internet koparsa parcali odenmis adisyonun "Kalan"i ve "Ode ve Kapat" onayi dogru kalsin.
+  /// v26 ile ayni desen: idempotent, dogrulanir; eksikse FIRLATIR (surum 26 korunur).
+  static Future<void> migrasyonV27(DatabaseExecutor db) async {
+    try {
+      await db.execute('ALTER TABLE local_ticket_items ADD COLUMN paid_discount REAL');
+    } catch (err) {
+      print('[LocalDb] v27 adim zaten var (local_ticket_items.paid_discount): $err');
+    }
+    final kalem = (await db.rawQuery('PRAGMA table_info(local_ticket_items)')).map((k) => (k['name'] ?? '').toString()).toSet();
+    if (!kalem.contains('paid_discount')) throw StateError('v27: local_ticket_items.paid_discount eklenemedi (surum 26 korunuyor)');
+    print('[LocalDb] v27 paid_discount hazir');
+  }
+
   static Future<void> migrasyonV26(DatabaseExecutor db) async {
     try {
       await db.execute('ALTER TABLE local_ticket_items ADD COLUMN ikram_type TEXT');
@@ -328,7 +342,7 @@ class LocalDbService {
   Future<Database> _openDb(String path) async {
     return await openDatabase(
       path,
-      version: 26, // v26 (POS 1.7.13): zayi (ikram_type, discount_percent, cached_zayi_reasons). v25 (POS 1.7.13): tarti/barkod kolonlari + cached_settings. v24 (28 Eki 2026): local_ticket_items.split_parent_id/split_seq/split_parts (kalem bolme). v23 (12 Eki 2026): cached_products.hide_on_summary_receipt (salon ozet fisi). v22 (19 Eyl 2026): cached_products.skip_pos_print (cevrimdisi mutfak fisi online kolla parite)
+      version: 27, // v27 (21 Ara 2026): local_ticket_items.paid_discount (parcali odemede kalemin aldigi indirim payi; cevrimdisi Kalan/Ode ve Kapat dogru kalsin). v26 (POS 1.7.13): zayi (ikram_type, discount_percent, cached_zayi_reasons). v25 (POS 1.7.13): tarti/barkod kolonlari + cached_settings. v24 (28 Eki 2026): local_ticket_items.split_parent_id/split_seq/split_parts (kalem bolme). v23 (12 Eki 2026): cached_products.hide_on_summary_receipt (salon ozet fisi). v22 (19 Eyl 2026): cached_products.skip_pos_print (cevrimdisi mutfak fisi online kolla parite)
       onCreate: _onCreate,
       onUpgrade: _onUpgrade,
       // Sahada: sync_service + print_queue_service + tables_screen aynı anda
@@ -915,6 +929,7 @@ class LocalDbService {
     ''');
     // v26: zayi sebepleri + kolonlar (yeni kurulumda da ayni goc fonksiyonu; tablolar yukarida olusturuldu)
     await migrasyonV26(db);
+    await migrasyonV27(db); // v27: parcali odemede indirim payi
 
     // İndeksler
     await db.execute('CREATE INDEX idx_products_category ON cached_products(category_id)');
@@ -1285,6 +1300,10 @@ class LocalDbService {
     // v26 (POS 1.7.13): zayi.
     if (oldVersion < 26) {
       await migrasyonV26(db);
+    }
+    // v27 (21 Ara 2026): parcali odemede indirim payi.
+    if (oldVersion < 27) {
+      await migrasyonV27(db);
     }
 
     // v11 (7 Tem 2026): offline-parity — masa detayi + masa takip ekrani canliyla birebir olsun.
@@ -3369,6 +3388,8 @@ class LocalDbService {
             'portion': it['portion']?.toString(),
             'payment_status': it['payment_status']?.toString(),
             'payment_method': it['payment_method']?.toString(),
+            // v27: parcali odemede kalemin aldigi indirim payi (sunucu authoritative; yoksa NULL)
+            'paid_discount': it['paid_discount'] != null ? _parseMoney(it['paid_discount']) : null,
             'delivered_at': it['delivered_at']?.toString(),
             'delivered_by': (it['delivered_by'] as num?)?.toInt(),
             'delivered_by_name': it['delivered_by_name']?.toString(),

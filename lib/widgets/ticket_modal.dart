@@ -1248,11 +1248,16 @@ class _TicketModalState extends State<TicketModal> {
         return;
       }
 
-      await widget.apiService.transferTable(
+      final sonuc = await widget.apiService.transferTable(
         ticketId: ticketId,
         newTableId: newTableId,
         waiterId: _waiterId,
       );
+      // Fable 8: sunucu reddettiyse (or. indirimli adisyon birlestirilemez) basari denmez, sebep gosterilir
+      if (sonuc['success'] != true) {
+        _showError('${sonuc['error'] ?? 'Masa degistirilemedi'}');
+        return;
+      }
 
       _showSuccess(isMerge
           ? 'Adisyonlar birleştirildi: ${selectedTable['section_name']} - Masa ${selectedTable['table_number']}'

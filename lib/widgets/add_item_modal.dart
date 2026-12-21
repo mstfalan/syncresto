@@ -5876,6 +5876,13 @@ class _AddItemModalState extends State<AddItemModal> {
             actionsPadding: const EdgeInsets.fromLTRB(16, 0, 16, 16),
             actions: [
               SizedBox(width: 140, height: 50, child: ElevatedButton(onPressed: () => Navigator.pop(ctx), style: ElevatedButton.styleFrom(backgroundColor: Colors.white, foregroundColor: _St.notr, side: const BorderSide(color: Color(0xFFCBD5E1))), child: const Text('İptal', style: TextStyle(fontSize: _St.yaziM)))),
+              // Fable 8 (K6): indirimli adisyon birlestirilemez -> kasiyer indirimi buradan kaldirabilsin (yalniz cevrimici;
+              // web kasa pos-indirim.js ile ayni: tutar 0 gonderilir, sunucu kirilimi ve kurum kaydini temizler).
+              if (!cevrimdisi && (_ticketDiscount > 0 || _indirimKaydiVar))
+                SizedBox(width: 140, height: 50, child: ElevatedButton(
+                  onPressed: () => Navigator.pop(ctx, {'kaldir': true}),
+                  style: ElevatedButton.styleFrom(backgroundColor: Colors.white, foregroundColor: Colors.red[700], side: BorderSide(color: Colors.red.shade200)),
+                  child: const Text('İndirimi Kaldır', style: TextStyle(fontSize: _St.yaziS, fontWeight: FontWeight.w600)))),
               SizedBox(width: 160, height: 50, child: ElevatedButton(
                 onPressed: () {
                   if (seciliKampanya != null) {
@@ -5928,6 +5935,17 @@ class _AddItemModalState extends State<AddItemModal> {
     );
 
     if (result == null) return;
+    if (result['kaldir'] == true) {
+      final ks = await widget.apiService.applyDiscount(
+        ticketId: widget.ticketId, discountType: 'amount', discountValue: 0, waiterId: widget.waiterId);
+      if (ks['success'] != true) {
+        _showError('İndirim kaldırılamadı: ${ks['error'] ?? 'bilinmeyen hata'}');
+        return;
+      }
+      _showSuccess('İndirim kaldırıldı');
+      await _loadTicketItems();
+      return;
+    }
     // 21 Ara 2026 KASA KAMPANYASI: tutar sunucuda (cevrimicide) ya da guncel kalemlerle kasada (cevrimdiside).
     if (result['campaign_id'] != null) {
       double? yerelTutar;
@@ -6036,6 +6054,49 @@ class _AddItemModalState extends State<AddItemModal> {
     Future.delayed(const Duration(seconds: 3), () => entry.remove());
   }
 
+  // Fable 8 (sunucu _indirimSinirlari ile ayni): indirim tavani icin odenen tutar — ikram/iptal haric; odenmemis kalem
+  // kalmadiysa 0 ("Ode ve Kapat" tum kalemleri paid isaretler, tahsilat indirimlidir; tavan indirimi 0'lamasin).
+  // Fable 8: etikette gosterilecek girilen yuzde (kurum/kampanya degil, breakdown.manual_percent); yoksa null
+  // Fable 8: tutari 0'a olceklenmis ama kirilimda kayitli indirim (kampanya/kurum/elle) de "kaldirilabilir" sayilir
+  // (sunucu K6 birlestirmeyi bu anahtarlarla reddeder; web kasa pos-indirim.js ile ayni kosul).
+  bool get _indirimKaydiVar {
+    try {
+      final b = _ticketInfo?['discount_breakdown'];
+      final c = b is String && b.trim().isNotEmpty ? jsonDecode(b) : b;
+      if (c is Map) {
+        return c['campaign'] == true || c['agreement'] == true || c['manual_percent'] != null || c['manual_tutar'] != null;
+      }
+    } catch (_) {}
+    return false;
+  }
+
+  double? get _girilenIndirimOrani {
+    try {
+      final b = _ticketInfo?['discount_breakdown'];
+      final c = b is String && b.trim().isNotEmpty ? jsonDecode(b) : b;
+      if (c is Map && c['manual_percent'] != null && c['agreement'] != true && c['campaign'] != true) {
+        final v = _safeDouble(c['manual_percent']);
+        return v > 0 ? v : null;
+      }
+    } catch (_) {}
+    return null;
+  }
+
+  double get _indirimOdenenTutar {
+    double t = 0;
+    bool odenmemisVar = false;
+    for (var item in _ticketItems) {
+      if (item['status'] == 'cancelled') continue;
+      if (item['is_ikram'] == true || item['is_ikram'] == 1) continue;
+      if (item['payment_status'] == 'paid') {
+        t += _safeDouble(item['unit_price']) * _safeDouble(item['quantity'], 1);
+      } else {
+        odenmemisVar = true;
+      }
+    }
+    return odenmemisVar ? t : 0;
+  }
+
   double get _paidTotal {
     double total = 0;
     for (var item in _ticketItems) {
@@ -6105,18 +6166,26 @@ class _AddItemModalState extends State<AddItemModal> {
     } catch (_) {}
     final kurum = bd != null && (bd['agreement'] == true || bd['agreement_max'] != null || bd['agreement_min'] != null ||
         bd['agreement_haric'] != null || bd['agreement_tutar'] != null);
+    // 21 Ara 2026 (K1/K2, sunucu _indirimSinirlari ile ayni): elle indirim combo indirimiyle ust uste binmez
+    // (taban = ara toplam - ikram - combo); hicbir indirim odenmis kalemlerin tutarini geri dusuremez.
+    final combo = _comboDiscount;
+    final elleTaban = (taban - combo) < 0 ? 0.0 : (taban - combo);
     double sonuc = ham;
-    if (!kurum) {
+    final kampanya = bd != null && bd['campaign'] == true;
+    if (!kurum && !kampanya) {
       final oran = LocalDbService.indirimOrani(bd) ?? _safeDouble(_ticketInfo!['discount_percent']);
       final tip = (_ticketInfo!['discount_type'] ?? '').toString();
       final mt = bd == null ? 0.0 : _safeDouble(bd['manual_tutar']);
       if (oran > 0 && (tip == 'percentage' || tip == 'percent')) {
-        sonuc = ((taban * oran / 100) * 100).roundToDouble() / 100;
+        sonuc = ((elleTaban * oran / 100) * 100).roundToDouble() / 100;
       } else if (mt > 0) {
         sonuc = mt;
       }
+      if (sonuc > elleTaban) sonuc = elleTaban;
     }
     if (sonuc > taban) sonuc = taban;
+    final tavan = taban - combo - _indirimOdenenTutar;
+    if (sonuc > tavan) sonuc = ((tavan < 0 ? 0.0 : tavan) * 100).roundToDouble() / 100;
     return sonuc < 0 ? 0 : sonuc;
   }
 
@@ -6840,7 +6909,8 @@ class _AddItemModalState extends State<AddItemModal> {
                     children: [
                       Text(
                         _ticketDiscountType == 'percentage'
-                            ? 'İndirim (%${(_ticketSubtotal > 0 ? (_ticketDiscount / _ticketSubtotal * 100) : 0).toStringAsFixed(0)})'
+                            // Fable 8: girilen oran gosterilir (combo varken indirim/ara toplam girilenden kucuk cikar)
+                            ? 'İndirim (%${(_girilenIndirimOrani ?? (_ticketSubtotal > 0 ? (_ticketDiscount / _ticketSubtotal * 100) : 0)).toStringAsFixed(0)})'
                             : 'İndirim',
                         style: TextStyle(fontSize: _St.yaziXs, color: Colors.red[700]),
                       ),

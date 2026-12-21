@@ -2026,6 +2026,10 @@ class ApiService {
     } catch (e) {
       print('[API] transferTable error: $e');
       _logService.error(LogType.error, 'Masa degistirme hatasi', error: e, details: {'ticket_id': ticketId, 'new_table_id': newTableId});
+      // 21 Ara 2026 (K6): sunucu aciklamasi (or. "Indirimli adisyon baska masayla birlestirilemez") kasiyere gosterilir
+      if (e is DioException && e.response?.data is Map && (e.response!.data as Map)['error'] != null) {
+        return {'success': false, 'error': '${(e.response!.data as Map)['error']}'};
+      }
       return {'success': false, 'error': e.toString()};
     }
   }

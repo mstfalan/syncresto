@@ -1258,6 +1258,7 @@ class SyncService {
                 'discount_type': 'amount',
                 'discount_value': tutar,
                 'waiter_id': payload['waiter_id'],
+                'is_offline': true, // Fable 8: kasada tahsil edildi -> sunucu reddetmez, kirpar
               });
             } on DioException catch (e2) {
               final k2 = e2.response?.statusCode;

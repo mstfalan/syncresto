@@ -48,6 +48,20 @@ class SahteApi implements ApiService {
   Future<List<dynamic>> getProducts() async => urunler;
   @override
   Future<List<Map<String, dynamic>>> getPaymentMethods() async => odemeYontemleri;
+  // 21 Ara 2026: indirim penceresi acilirken okunan listeler (kurum + kasa kampanyasi) — salt okuma, bos
+  @override
+  Future<List<Map<String, dynamic>>> getAgreements() async => <Map<String, dynamic>>[];
+  @override
+  List<Map<String, dynamic>> get anlasmaOnbellegi => <Map<String, dynamic>>[];
+  @override
+  Future<List<Map<String, dynamic>>> anlasmalarOnbellekten() async => <Map<String, dynamic>>[];
+  @override
+  Future<void> kasaKampanyalariniTazele() async {}
+  @override
+  Future<Map<String, dynamic>> adisyonKampanyalari({required int ticketId, required int waiterId, String? kod}) async =>
+      <String, dynamic>{'success': true, 'kampanyalar': <dynamic>[]};
+  @override
+  Future<List<Map<String, dynamic>>> kampanyalarOnbellekten() async => <Map<String, dynamic>>[];
   @override
   Future<Map<String, dynamic>?> getTableTicket(int tableId) async => <String, dynamic>{
         'ticket': <String, dynamic>{

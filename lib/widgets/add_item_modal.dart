@@ -26,6 +26,7 @@ import '../services/barkod_cozucu.dart';
 import '../services/barkod_tamponu.dart';
 import '../services/urun_arama.dart';
 import '../services/local_db_service.dart';
+import '../services/kasa_kampanya.dart';
 import '../services/kisisel_dizilim.dart'; // 13 Ara 2026: bu bilgisayara ozel kategori/urun/dugme sirasi
 import 'tarti_penceresi.dart';
 import 'rezervasyon_dialog.dart'; // 21 Ara 2026: masadaki rezervasyon rozeti / olustur / kaldir
@@ -397,6 +398,43 @@ class _AddItemModalState extends State<AddItemModal> {
     if (d > taban) d = taban;
     d = (d * 100).roundToDouble() / 100;
     return (tutar: d, yuzde: yuzdeMi ? v : null);
+  }
+
+  /// 21 Ara 2026 KASA KAMPANYASI — cevrimdisi kampanya sepeti: sunucu _kampanyaSepeti ile ayni kural
+  /// (iptal/ikram disi, COMBO disi kalemler; kesirli adet tek satir tutar). Kategori urun listesinden.
+  ({List<Map<String, dynamic>> kalemler, double araToplam}) _kampanyaSepetiYerel() {
+    final comboIds = _comboResult.comboProductIds.toSet();
+    final kalemler = <Map<String, dynamic>>[];
+    double ara = 0;
+    for (final it in _ticketItems) {
+      if (it['status'] == 'cancelled') continue;
+      if (IkramRules.kalemIkramMi(it)) continue;
+      final pid = _safeInt(it['product_id']);
+      if (pid != null && comboIds.contains(pid)) continue;
+      var fiyat = _safeDouble(it['unit_price']);
+      var adet = _safeDouble(it['quantity'], 1);
+      if (adet != adet.roundToDouble()) {
+        fiyat = fiyat * adet;
+        adet = 1;
+      }
+      final urun = pid == null ? null : _products.where((p) => _safeInt(p['id']) == pid).firstOrNull;
+      kalemler.add({
+        'product_id': pid,
+        'category_id': it['category_id'] ?? urun?['category_id'],
+        'price': fiyat,
+        'quantity': adet.toInt(),
+      });
+      ara += fiyat * adet;
+    }
+    return (kalemler: kalemler, araToplam: (ara * 100).roundToDouble() / 100);
+  }
+
+  /// Cevrimdisi kampanya tutari; null = uygulanamaz (sebep icin KasaKampanya.uygunluk).
+  double? _kampanyaYerel(Map<String, dynamic> k, DateTime an) {
+    final sp = _kampanyaSepetiYerel();
+    if (KasaKampanya.uygunluk(k, sp.araToplam, an) != null) return null;
+    final t = KasaKampanya.hesapla(k, sp.kalemler, sp.araToplam);
+    return t > 0 ? t : null;
   }
 
   bool get _duzenleYetkisi {
@@ -3991,6 +4029,7 @@ class _AddItemModalState extends State<AddItemModal> {
     // 21 Ara 2026: cevrimdisi kurum indirimi guncel kalemlerle yeniden hesaplanir (kasa = sunucu).
     try {
       if (await widget.apiService.cevrimdisiKurumIndiriminiTazele(widget.ticketId, _kurumIndirimiYerel)) await _loadTicketItems();
+      if (await widget.apiService.cevrimdisiKampanyaIndiriminiTazele(widget.ticketId, _kampanyaYerel)) await _loadTicketItems();
     } catch (_) {}
     if (!mounted) return;
     // Ödenmemiş ürünleri bul
@@ -4124,6 +4163,7 @@ class _AddItemModalState extends State<AddItemModal> {
     // 21 Ara 2026: cevrimdisi kurum indirimi guncel kalemlerle yeniden hesaplanir (kasa = sunucu).
     try {
       if (await widget.apiService.cevrimdisiKurumIndiriminiTazele(widget.ticketId, _kurumIndirimiYerel)) await _loadTicketItems();
+      if (await widget.apiService.cevrimdisiKampanyaIndiriminiTazele(widget.ticketId, _kampanyaYerel)) await _loadTicketItems();
     } catch (_) {}
     if (!mounted) return;
     if (widget.quickSale) { // 1.7.13: hizli satis adisyonu baska kasaya alindiysa bu kasadan islem YOK (normal masada akis ayni)
@@ -4414,6 +4454,7 @@ class _AddItemModalState extends State<AddItemModal> {
     // 21 Ara 2026: cevrimdisi kurum indirimi guncel kalemlerle yeniden hesaplanir (kasa = sunucu).
     try {
       if (await widget.apiService.cevrimdisiKurumIndiriminiTazele(widget.ticketId, _kurumIndirimiYerel)) await _loadTicketItems();
+      if (await widget.apiService.cevrimdisiKampanyaIndiriminiTazele(widget.ticketId, _kampanyaYerel)) await _loadTicketItems();
     } catch (_) {}
     if (!mounted) return;
     // Ticket items'ı yenile
@@ -5462,10 +5503,27 @@ class _AddItemModalState extends State<AddItemModal> {
     if (_indirimAciliyor) return;
     _indirimAciliyor = true;
     List<Map<String, dynamic>> kurumlar;
+    // 21 Ara 2026 KASA KAMPANYASI: cevrimicide liste + tutar sunucudan; cevrimdisinda kodsuz kampanyalar yerelde hesaplanir.
+    List<Map<String, dynamic>> kampanyalar = [];
     try {
       kurumlar = widget.apiService.isOnline
           ? await widget.apiService.getAgreements().timeout(const Duration(seconds: 3), onTimeout: () => widget.apiService.anlasmaOnbellegi)
           : await widget.apiService.anlasmalarOnbellekten();
+      if (widget.apiService.isOnline) {
+        unawaited(widget.apiService.kasaKampanyalariniTazele());
+        final ks = await widget.apiService
+            .adisyonKampanyalari(ticketId: widget.ticketId, waiterId: widget.waiterId)
+            .timeout(const Duration(seconds: 3), onTimeout: () => <String, dynamic>{'success': false});
+        if (ks['success'] == true && ks['kampanyalar'] is List) {
+          kampanyalar = (ks['kampanyalar'] as List).whereType<Map>().map((e) => Map<String, dynamic>.from(e)).toList();
+        }
+      } else {
+        final simdi = DateTime.now();
+        for (final k in await widget.apiService.kampanyalarOnbellekten()) {
+          final t = _kampanyaYerel(k, simdi);
+          if (t != null) kampanyalar.add({'id': k['id'], 'name': k['name'], 'type': k['campaign_type'], 'kupon': false, 'discount': t, 'uygun': true});
+        }
+      }
     } finally {
       _indirimAciliyor = false;
     }
@@ -5475,8 +5533,8 @@ class _AddItemModalState extends State<AddItemModal> {
     final cevrimdisi = !widget.apiService.isOnline;
     if (cevrimdisi) {
       kurumlar = kurumlar.where((a) => a['verification'] == 'none').toList();
-      if (kurumlar.isEmpty) {
-        _showError('Çevrimdışında yalnız kasada seçilen kurum indirimleri uygulanabilir; tanımlı kurum yok ya da internet gerekli');
+      if (kurumlar.isEmpty && kampanyalar.isEmpty) {
+        _showError('Çevrimdışında yalnız kasada seçilen kurum ve kodsuz kampanya indirimleri uygulanabilir; uygun olan yok ya da internet gerekli');
         return;
       }
     }
@@ -5490,6 +5548,15 @@ class _AddItemModalState extends State<AddItemModal> {
         String localType = 'percentage';
         Map<String, dynamic>? secili;
         String? kurumHata;
+        Map<String, dynamic>? seciliKampanya;
+        final kuponCtrl = TextEditingController();
+        String? kuponHata;
+        bool kuponSorgu = false;
+        var kampListe = List<Map<String, dynamic>>.from(kampanyalar);
+        String para(dynamic v) {
+          final d = (v is num) ? v.toDouble() : double.tryParse('$v') ?? 0;
+          return '₺${d == d.roundToDouble() ? d.toStringAsFixed(0) : d.toStringAsFixed(2)}';
+        }
         String oranMetni(Map<String, dynamic> a) {
           final v = (a['discount_value'] as num?)?.toDouble() ?? 0;
           final s = v == v.roundToDouble() ? v.toStringAsFixed(0) : v.toStringAsFixed(2);
@@ -5509,6 +5576,126 @@ class _AddItemModalState extends State<AddItemModal> {
               mainAxisSize: MainAxisSize.min,
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
+                // 21 Ara 2026 KASA KAMPANYASI: panelde "isletmede de gecerli" isaretli kampanyalar (tutar sunucudan)
+                if (kampListe.isNotEmpty || !cevrimdisi) ...[
+                  const Text('Kampanyalar', style: TextStyle(fontSize: _St.yaziS, fontWeight: FontWeight.bold, color: Color(0xFF4338CA))),
+                  const SizedBox(height: 8),
+                  if (kampListe.isEmpty)
+                    const Text('Bu adisyona uygulanabilir kampanya yok', style: TextStyle(fontSize: _St.yaziS, color: _St.notr)),
+                  Wrap(
+                    spacing: 8,
+                    runSpacing: 8,
+                    children: kampListe.map((k) {
+                      final uygun = k['uygun'] == true;
+                      final secik = seciliKampanya != null && seciliKampanya!['id'] == k['id'];
+                      return Opacity(
+                        opacity: uygun ? 1 : 0.5,
+                        child: Material(
+                          color: secik ? const Color(0xFF4F46E5) : const Color(0xFFEEF2FF),
+                          borderRadius: BorderRadius.circular(_St.yaricap),
+                          child: InkWell(
+                            borderRadius: BorderRadius.circular(_St.yaricap),
+                            onTap: !uygun
+                                ? null
+                                : () => setDialogState(() {
+                                      seciliKampanya = secik ? null : k;
+                                      secili = null;
+                                      kurumHata = null;
+                                    }),
+                            child: Container(
+                              constraints: const BoxConstraints(minHeight: 52),
+                              padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
+                              decoration: BoxDecoration(
+                                borderRadius: BorderRadius.circular(_St.yaricap),
+                                border: Border.all(color: secik ? const Color(0xFF4F46E5) : const Color(0xFFC7D2FE)),
+                              ),
+                              child: Row(mainAxisSize: MainAxisSize.min, children: [
+                                Icon(k['kupon'] == true ? Icons.confirmation_number_outlined : Icons.local_offer_outlined,
+                                    size: 18, color: secik ? Colors.white : const Color(0xFF4F46E5)),
+                                const SizedBox(width: 8),
+                                ConstrainedBox(
+                                  constraints: const BoxConstraints(maxWidth: 220),
+                                  child: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.start, children: [
+                                    Text('${k['name'] ?? ''}'.trim(), overflow: TextOverflow.ellipsis,
+                                        style: TextStyle(fontSize: _St.yaziS, fontWeight: FontWeight.w600, color: secik ? Colors.white : const Color(0xFF1F2937))),
+                                    if (!uygun && k['sebep'] != null)
+                                      Text('${k['sebep']}', overflow: TextOverflow.ellipsis, style: const TextStyle(fontSize: 12, color: Color(0xFF64748B))),
+                                  ]),
+                                ),
+                                if (uygun) ...[
+                                  const SizedBox(width: 8),
+                                  Text('-${para(k['discount'])}',
+                                      style: TextStyle(fontSize: _St.yaziM, fontWeight: FontWeight.w800, color: secik ? Colors.white : const Color(0xFF4338CA))),
+                                ],
+                              ]),
+                            ),
+                          ),
+                        ),
+                      );
+                    }).toList(),
+                  ),
+                  if (!cevrimdisi) ...[
+                    const SizedBox(height: 10),
+                    Row(children: [
+                      Expanded(
+                        child: TextField(
+                          controller: kuponCtrl,
+                          textCapitalization: TextCapitalization.characters,
+                          style: const TextStyle(fontSize: _St.yaziM),
+                          decoration: InputDecoration(
+                            labelText: 'Kupon kodu',
+                            isDense: true,
+                            border: OutlineInputBorder(borderRadius: BorderRadius.circular(_St.yaricap)),
+                          ),
+                        ),
+                      ),
+                      const SizedBox(width: 8),
+                      SizedBox(
+                        height: 48,
+                        child: ElevatedButton(
+                          onPressed: kuponSorgu
+                              ? null
+                              : () async {
+                                  final kod = kuponCtrl.text.trim();
+                                  if (kod.isEmpty) {
+                                    setDialogState(() => kuponHata = 'Kupon kodunu yazın');
+                                    return;
+                                  }
+                                  setDialogState(() {
+                                    kuponSorgu = true;
+                                    kuponHata = null;
+                                  });
+                                  final r = await widget.apiService.adisyonKampanyalari(ticketId: widget.ticketId, waiterId: widget.waiterId, kod: kod);
+                                  setDialogState(() {
+                                    kuponSorgu = false;
+                                    if (r['success'] == true && r['kampanyalar'] is List) {
+                                      kampListe = (r['kampanyalar'] as List).whereType<Map>().map((e) => Map<String, dynamic>.from(e)).toList();
+                                      final kupon = kampListe.where((k) => k['kupon'] == true).firstOrNull;
+                                      if (kupon != null && kupon['uygun'] == true) {
+                                        seciliKampanya = {...kupon, 'kod': kod};
+                                        secili = null;
+                                      } else if (kupon != null) {
+                                        kuponHata = '${kupon['sebep'] ?? 'Kupon bu adisyona uygulanamaz'}';
+                                      }
+                                    } else {
+                                      kuponHata = '${r['error'] ?? 'Kupon bulunamadı'}';
+                                    }
+                                  });
+                                },
+                          style: ElevatedButton.styleFrom(backgroundColor: const Color(0xFF4F46E5), foregroundColor: Colors.white),
+                          child: kuponSorgu
+                              ? const SizedBox(width: 18, height: 18, child: CircularProgressIndicator(strokeWidth: 2, color: Colors.white))
+                              : const Text('Sorgula', style: TextStyle(fontSize: _St.yaziS, fontWeight: FontWeight.bold)),
+                        ),
+                      ),
+                    ]),
+                    if (kuponHata != null) ...[
+                      const SizedBox(height: 6),
+                      Text(kuponHata!, style: const TextStyle(color: Color(0xFFDC2626), fontSize: _St.yaziS)),
+                    ],
+                  ],
+                  const SizedBox(height: 16),
+                ],
                 if (kurumlar.isNotEmpty) ...[
                   const Text('Anlaşmalı Kurumlar', style: TextStyle(fontSize: _St.yaziS, fontWeight: FontWeight.bold, color: Color(0xFF5B21B6))),
                   const SizedBox(height: 8),
@@ -5524,6 +5711,7 @@ class _AddItemModalState extends State<AddItemModal> {
                           borderRadius: BorderRadius.circular(_St.yaricap),
                           onTap: () => setDialogState(() {
                             secili = secik ? null : a;
+                            seciliKampanya = null;
                             kurumHata = null;
                           }),
                           child: Container(
@@ -5594,11 +5782,18 @@ class _AddItemModalState extends State<AddItemModal> {
                     const SizedBox(height: 8),
                     Text(kurumHata!, style: const TextStyle(color: Color(0xFFDC2626), fontSize: _St.yaziS)),
                   ],
+                ] else if (seciliKampanya != null) ...[
+                  Container(
+                    padding: const EdgeInsets.all(12),
+                    decoration: BoxDecoration(color: const Color(0xFFEEF2FF), borderRadius: BorderRadius.circular(_St.yaricap)),
+                    child: Text('${seciliKampanya!['name'] ?? ''}'.trim() + ' · ${para(seciliKampanya!['discount'])} indirim. Ürün eklenip çıkarılınca tutar kendiliğinden güncellenir.',
+                        style: const TextStyle(fontSize: _St.yaziS, color: Color(0xFF3730A3), fontWeight: FontWeight.w600)),
+                  ),
                 ] else if (cevrimdisi) ...[
                   Container(
                     padding: const EdgeInsets.all(12),
                     decoration: BoxDecoration(color: const Color(0xFFFFF7ED), borderRadius: BorderRadius.circular(_St.yaricap), border: Border.all(color: const Color(0xFFFED7AA))),
-                    child: const Text('Çevrimdışı: yalnız yukarıdaki kurum indirimleri uygulanabilir. Elle indirim ve kod / telefon isteyen kurumlar için internet gerekir.',
+                    child: const Text('Çevrimdışı: yalnız yukarıdaki kurum ve kampanya indirimleri uygulanabilir. Elle indirim, kupon ve kod / telefon isteyen kurumlar için internet gerekir.',
                         style: TextStyle(fontSize: _St.yaziS, color: Color(0xFF9A3412))),
                   ),
                 ] else ...[
@@ -5663,6 +5858,16 @@ class _AddItemModalState extends State<AddItemModal> {
               SizedBox(width: 140, height: 50, child: ElevatedButton(onPressed: () => Navigator.pop(ctx), style: ElevatedButton.styleFrom(backgroundColor: Colors.white, foregroundColor: _St.notr, side: const BorderSide(color: Color(0xFFCBD5E1))), child: const Text('İptal', style: TextStyle(fontSize: _St.yaziM)))),
               SizedBox(width: 160, height: 50, child: ElevatedButton(
                 onPressed: () {
+                  if (seciliKampanya != null) {
+                    Navigator.pop(ctx, {
+                      'campaign_id': (seciliKampanya!['id'] as num).toInt(),
+                      'campaign_name': '${seciliKampanya!['name'] ?? ''}'.trim(),
+                      'campaign_code': seciliKampanya!['kod'],
+                      'type': 'amount',
+                      'value': ((seciliKampanya!['discount'] as num?) ?? 0).toDouble(),
+                    });
+                    return;
+                  }
                   if (secili != null) {
                     final tel = telCtrl.text.trim();
                     final kod = kodCtrl.text.trim();
@@ -5703,6 +5908,35 @@ class _AddItemModalState extends State<AddItemModal> {
     );
 
     if (result == null) return;
+    // 21 Ara 2026 KASA KAMPANYASI: tutar sunucuda (cevrimicide) ya da guncel kalemlerle kasada (cevrimdiside).
+    if (result['campaign_id'] != null) {
+      double? yerelTutar;
+      if (cevrimdisi) {
+        final k = (await widget.apiService.kampanyalarOnbellekten())
+            .firstWhere((x) => (x['id'] as num?)?.toInt() == result['campaign_id'], orElse: () => <String, dynamic>{});
+        yerelTutar = k.isEmpty ? null : _kampanyaYerel(k, DateTime.now());
+        if (yerelTutar == null) {
+          _showError('Bu kampanya şu an bu adisyona uygulanamaz');
+          return;
+        }
+      }
+      final ks = await widget.apiService.applyDiscount(
+        ticketId: widget.ticketId,
+        discountType: 'amount',
+        discountValue: yerelTutar ?? (result['value'] as double),
+        waiterId: widget.waiterId,
+        campaignId: result['campaign_id'] as int,
+        campaignCode: result['campaign_code'] as String?,
+        cevrimdisiTutar: yerelTutar,
+      );
+      if (ks['success'] != true) {
+        _showError('Kampanya uygulanamadı: ${ks['error'] ?? 'bilinmeyen hata'}');
+        return;
+      }
+      _showSuccess('Kampanya uygulandı: ${result['campaign_name']}');
+      await _loadTicketItems();
+      return;
+    }
     // Cevrimdisi kurum: tutar kasada hesaplanir (sunucu kurali); en az adisyon altindaysa uygulanmaz.
     ({double tutar, double? yuzde})? yerelHesap;
     if (cevrimdisi && result['agreement_id'] != null) {
@@ -6313,11 +6547,23 @@ class _AddItemModalState extends State<AddItemModal> {
             child: FittedBox(
               fit: BoxFit.scaleDown,
               alignment: Alignment.bottomRight,
-              child: Text(
-                isOutOfStock ? 'Tükendi' : _fiyatEtiketi(product), // tartilida "1700 TL/Kg"
-                maxLines: 1,
-                style: TextStyle(color: fiyatRengi, fontWeight: FontWeight.w800, fontSize: _St.yaziM),
-              ),
+              // 21 Ara 2026 FLASH KASADA: gunun firsat urunu -> eski fiyat ustu cizili + simsek + indirimli fiyat
+              child: (!isOutOfStock && product['flash_aktif'] == true)
+                  ? Row(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.center, children: [
+                      const Icon(Icons.bolt_rounded, size: 18, color: Color(0xFFF97316)),
+                      Text('${product['flash_original_price'] ?? ''} TL',
+                          maxLines: 1,
+                          style: TextStyle(color: Colors.grey[500], fontSize: _St.yaziS, decoration: TextDecoration.lineThrough)),
+                      const SizedBox(width: 6),
+                      Text(_fiyatEtiketi(product),
+                          maxLines: 1,
+                          style: const TextStyle(color: Color(0xFFEA580C), fontWeight: FontWeight.w800, fontSize: _St.yaziM)),
+                    ])
+                  : Text(
+                      isOutOfStock ? 'Tükendi' : _fiyatEtiketi(product), // tartilida "1700 TL/Kg"
+                      maxLines: 1,
+                      style: TextStyle(color: fiyatRengi, fontWeight: FontWeight.w800, fontSize: _St.yaziM),
+                    ),
             ),
           ),
         ],

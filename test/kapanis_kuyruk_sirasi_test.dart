@@ -37,7 +37,8 @@ void main() {
     test('sync: close/void, kendinden once kuyruga girmis bekleyen kalem varsa bu tur bekler (hata sayilmaz)', () {
       final sync = _oku('lib/services/sync_service.dart');
       final g = _arasi(sync, 'Future<bool> _processSyncItem(', 'switch (entityType)');
-      expect(g.contains("(action == 'close' || action == 'void')"), isTrue);
+      // 21 Ara 2026 (Fable D-6): cevrimdisi kurum/kampanya indirimi de ayni kapidan gecer
+      expect(g.contains("(action == 'close' || action == 'void' || action == 'discount')"), isTrue);
       expect(g.contains('bekleyenKalemKaydiVar(localId, oncekiSyncId: syncId)'), isTrue);
       final bekletme = g.substring(g.indexOf('bekleyenKalemKaydiVar'));
       expect(bekletme.indexOf('return false;'), lessThan(bekletme.indexOf('markSyncFailed') < 0 ? 1 << 30 : bekletme.indexOf('markSyncFailed')));

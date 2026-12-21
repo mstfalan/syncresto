@@ -2716,6 +2716,42 @@ class LocalDbService {
     );
   }
 
+  /// 21 Ara 2026 CEVRIMDISI KASA KAMPANYASI: kurum indirimiyle ayni desen (yerel tutar + kuyruga 'discount').
+  /// payload: campaign_id + campaign_at (uygulandigi an; sunucu ayni anla yeniden hesaplar) + tutar (yedek sabit tutar).
+  Future<void> kampanyaIndirimiYerelUygula({
+    required int localTicketId,
+    required int campaignId,
+    required int waiterId,
+    required double tutar,
+    required String uygulandigiAn,
+  }) async {
+    final db = await database;
+    final ticket = await getLocalTicket(localTicketId);
+    if (ticket == null) return;
+    final dependsOn = await _lastPendingItemSyncId(localTicketId) ?? _resolveDependsOn(ticket);
+    final sub = (ticket['subtotal'] as num?)?.toDouble() ?? 0;
+    await db.update(
+      'local_tickets',
+      {'discount_amount': tutar, 'discount_type': 'amount', 'discount_percent': null, 'total': sub - tutar},
+      where: 'local_id = ?',
+      whereArgs: [localTicketId],
+    );
+    await addToSyncQueue(
+      action: 'discount',
+      entityType: 'ticket',
+      localId: localTicketId,
+      payload: {
+        'local_ticket_id': localTicketId,
+        'campaign_id': campaignId,
+        'campaign_at': uygulandigiAn,
+        'waiter_id': waiterId,
+        'tutar': tutar,
+      },
+      description: 'Masa ${ticket['table_number'] ?? ''}: Kampanya indirimi (çevrimdışı)',
+      dependsOnSyncId: dependsOn,
+    );
+  }
+
   /// 21 Ara 2026: adisyonun kuyrukta BEKLEYEN (pending) kurum indirimi kaydi; yoksa null.
   /// in_progress olan (o an gonderiliyor) dokunulmaz -> null.
   Future<Map<String, dynamic>?> bekleyenKurumIndirimi(int localTicketId) async {

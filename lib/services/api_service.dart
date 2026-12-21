@@ -489,17 +489,85 @@ class ApiService {
       try {
         final response = await _dio.get('/api/pos/products');
         await _localDb.cacheProducts(List<Map<String, dynamic>>.from(response.data));
-        return response.data;
+        return _flashUygula(response.data as List, await _bugunkuFlash(ag: true));
       } on DioException catch (e) {
         if (kDebugMode) print('[API] Online products basarisiz: ${e.message}');
       }
     }
-    return await _localDb.getCachedProducts();
+    return _flashUygula(await _localDb.getCachedProducts(), await _bugunkuFlash(ag: false));
   }
 
   // Cache-first (UI aninda yuklensin)
   Future<List<dynamic>> getCachedCategories() async => await _localDb.getCachedCategories();
-  Future<List<dynamic>> getCachedProducts() async => await _localDb.getCachedProducts();
+  Future<List<dynamic>> getCachedProducts() async =>
+      _flashUygula(await _localDb.getCachedProducts(), await _bugunkuFlash(ag: false));
+
+  // =============================================
+  // 21 Ara 2026 FLASH KASADA ("isletmede de gecerli")
+  // Gunun flash urunu (panelde "isletmede de gecerli" isaretli) kasada indirimli fiyatla satilir. Liste tarihiyle
+  // (TR gunu) cached_settings '_pos_flash'ta tutulur; YALNIZ ayni gun uygulanir (cevrimdisi gece yarisi gecse eski
+  // fiyat kullanilmaz). Uygulama: bellekteki urun kopyasinda restaurant_price = flash fiyati (SQLite onbellegine
+  // ASIL fiyat yazilir) -> fiyat okuyan tum yollar (varyant, ek, kalem duzenleme) ayni fiyati gorur; kalem eklendigi an
+  // fiyat kilitlenir. Tartili urun flash olmaz (sunucu da dondurmez).
+  // =============================================
+  static Map<String, dynamic>? _flashBellek;
+  static DateTime? _flashSonCekim;
+
+  static String trBugun() {
+    final t = DateTime.now().toUtc().add(const Duration(hours: 3));
+    return '${t.year.toString().padLeft(4, '0')}-${t.month.toString().padLeft(2, '0')}-${t.day.toString().padLeft(2, '0')}';
+  }
+
+  Future<Map<int, Map<String, dynamic>>> _bugunkuFlash({required bool ag}) async {
+    final simdi = DateTime.now();
+    if (ag && _connectivity.isOnline &&
+        (_flashSonCekim == null || simdi.difference(_flashSonCekim!).inMinutes >= 5 || _flashBellek?['tarih'] != trBugun())) {
+      try {
+        final r = await _dio.get('/api/pos/flash',
+            options: Options(receiveTimeout: const Duration(seconds: 4), sendTimeout: const Duration(seconds: 4)));
+        if (r.data is Map && r.data['success'] == true) {
+          _flashBellek = Map<String, dynamic>.from(r.data as Map);
+          _flashSonCekim = simdi;
+          try { await _localDb.cacheSettings({'_pos_flash': _flashBellek}); } catch (_) {}
+        }
+      } catch (e) {
+        if (kDebugMode) print('[API] flash alinamadi: $e');
+      }
+    }
+    if (_flashBellek == null) {
+      try {
+        final d = await _localDb.getCachedSettingJson('_pos_flash');
+        if (d is Map) _flashBellek = Map<String, dynamic>.from(d);
+      } catch (_) {}
+    }
+    final f = _flashBellek;
+    if (f == null || f['tarih'] != trBugun() || f['urunler'] is! List) return const {};
+    final sonuc = <int, Map<String, dynamic>>{};
+    for (final u in (f['urunler'] as List).whereType<Map>()) {
+      final id = int.tryParse('${u['product_id']}');
+      final fiyat = double.tryParse('${u['flash_price']}');
+      if (id != null && fiyat != null && fiyat > 0) sonuc[id] = Map<String, dynamic>.from(u);
+    }
+    return sonuc;
+  }
+
+  List<dynamic> _flashUygula(List<dynamic> urunler, Map<int, Map<String, dynamic>> flash) {
+    if (flash.isEmpty) return urunler;
+    return urunler.map((p) {
+      if (p is! Map) return p;
+      final f = flash[int.tryParse('${p['id']}')];
+      if (f == null) return p;
+      final tarti = p['is_weighable'] == true || p['is_weighable'] == 1;
+      if (tarti) return p;
+      final m = Map<String, dynamic>.from(p);
+      final rp = double.tryParse('${p['restaurant_price']}');
+      m['flash_original_price'] = (rp != null && rp != 0) ? rp : double.tryParse('${p['price']}');
+      m['restaurant_price'] = double.tryParse('${f['flash_price']}');
+      m['flash_aktif'] = true;
+      m['flash_yuzde'] = f['discount_percent'];
+      return m;
+    }).toList();
+  }
 
   // =============================================
   // Tickets (Adisyonlar) - Offline destekli
@@ -2042,6 +2110,112 @@ class ApiService {
     return true;
   }
 
+  // =============================================
+  // 21 Ara 2026 KASA KAMPANYASI ("isletmede de gecerli") — kasiyer indirim penceresinden secer.
+  // Cevrimici: liste + tutar sunucudan (kupon kodu sunucuda dogrulanir). Cevrimdisi: yalniz KODSUZ kampanyalar,
+  // tanimlar cached_settings '_pos_kampanyalar'dan, tutar KasaKampanya (sunucu motoruyla ayni kural) ile; kuyruga
+  // 'discount' (campaign_id + uygulandigi an) birakilir, sunucu ayni anla yeniden hesaplar.
+  // =============================================
+  static List<Map<String, dynamic>> _kampanyaOnbellek = const [];
+
+  Future<List<Map<String, dynamic>>> kampanyalarOnbellekten() async {
+    if (_kampanyaOnbellek.isNotEmpty) return _kampanyaOnbellek;
+    try {
+      final d = await _localDb.getCachedSettingJson('_pos_kampanyalar');
+      if (d is List) _kampanyaOnbellek = d.whereType<Map>().map((e) => Map<String, dynamic>.from(e)).toList();
+    } catch (_) {}
+    return _kampanyaOnbellek;
+  }
+
+  /// Cevrimdisi hesap icin kodsuz kampanya tanimlarini sunucudan alip saklar (cevrimiciyken pencere acilisinda).
+  Future<void> kasaKampanyalariniTazele() async {
+    if (!_connectivity.isOnline) return;
+    try {
+      final r = await _dio.get('/api/pos/campaigns',
+          options: Options(receiveTimeout: const Duration(seconds: 4), sendTimeout: const Duration(seconds: 4)));
+      if (r.data is Map && r.data['kampanyalar'] is List) {
+        _kampanyaOnbellek = (r.data['kampanyalar'] as List).whereType<Map>().map((e) => Map<String, dynamic>.from(e)).toList();
+        try { await _localDb.cacheSettings({'_pos_kampanyalar': _kampanyaOnbellek}); } catch (_) {}
+      }
+    } catch (e) {
+      if (kDebugMode) print('[API] kasa kampanyalari alinamadi: $e');
+    }
+  }
+
+  /// Bu adisyona uyan kampanyalar (sunucu hesabi). [kod] verilirse eslesen kupon da listelenir.
+  /// Donus: {'success': true, 'kampanyalar': [...]} ya da {'success': false, 'error': ...}.
+  Future<Map<String, dynamic>> adisyonKampanyalari({required int ticketId, required int waiterId, String? kod}) async {
+    try {
+      final r = await _dio.post('/api/pos/tickets/$ticketId/campaigns',
+          data: {'waiter_id': waiterId, if (kod != null && kod.trim().isNotEmpty) 'code': kod.trim()},
+          options: Options(receiveTimeout: const Duration(seconds: 5), sendTimeout: const Duration(seconds: 5)));
+      return Map<String, dynamic>.from(r.data as Map);
+    } catch (e) {
+      if (e is DioException) {
+        final g = e.response?.data;
+        if (g is Map && g['error'] != null) return {'success': false, 'error': g['error'].toString()};
+      }
+      return {'success': false, 'error': 'Kampanyalar alınamadı'};
+    }
+  }
+
+  Future<Map<String, dynamic>> _kampanyaIndirimiCevrimdisi(int ticketId, int campaignId, int waiterId, double tutar) async {
+    Map<String, dynamic>? yerel = await _localDb.getLocalTicket(ticketId);
+    yerel ??= await _localDb.getLocalTicketByServerId(ticketId);
+    if (yerel == null || yerel['local_id'] == null) {
+      return {'success': false, 'error': 'Adisyon bu kasada kayıtlı değil; internet gelince tekrar deneyin'};
+    }
+    if (yerel['status'] != null && yerel['status'] != 'open') {
+      return {'success': false, 'error': 'Kapalı adisyona indirim uygulanamaz'};
+    }
+    await _localDb.kampanyaIndirimiYerelUygula(
+      localTicketId: yerel['local_id'] as int,
+      campaignId: campaignId,
+      waiterId: waiterId,
+      tutar: tutar,
+      uygulandigiAn: DateTime.now().toUtc().toIso8601String(),
+    );
+    _logService.logAction('Kampanya indirimi (cevrimdisi) kuyruga verildi', details: {
+      'local_ticket_id': yerel['local_id'], 'campaign_id': campaignId, 'tutar': tutar,
+    });
+    return {'success': true, 'cevrimdisi': true, 'discount_amount': tutar};
+  }
+
+  /// Cevrimdisi kampanya indirimi uygulandiktan SONRA kalem degistiyse kapanistan once guncel kalemlerle yeniden
+  /// hesaplanir (kurum tazelemesiyle ayni desen). [hesapla] 0/null donerse indirim kaldirilir. Degistiyse true.
+  Future<bool> cevrimdisiKampanyaIndiriminiTazele(int ticketId, double? Function(Map<String, dynamic> kampanya, DateTime an) hesapla) async {
+    if (_connectivity.isOnline) return false;
+    Map<String, dynamic>? yerel = await _localDb.getLocalTicket(ticketId);
+    yerel ??= await _localDb.getLocalTicketByServerId(ticketId);
+    final localId = yerel?['local_id'] as int?;
+    if (localId == null) return false;
+    final bekleyen = await _localDb.bekleyenKurumIndirimi(localId); // bekleyen 'discount' kaydi (kurum ya da kampanya)
+    if (bekleyen == null) return false;
+    final yuk = bekleyen['payload'] as Map<String, dynamic>;
+    final kid = (yuk['campaign_id'] as num?)?.toInt();
+    if (kid == null) return false; // kurum kaydi: kurum tazelemesi bakar
+    final liste = await kampanyalarOnbellekten();
+    final k = liste.firstWhere((x) => (x['id'] as num?)?.toInt() == kid, orElse: () => <String, dynamic>{});
+    if (k.isEmpty) return false;
+    final an = DateTime.tryParse('${yuk['campaign_at']}') ?? DateTime.now();
+    final t = hesapla(k, an);
+    final eski = (yuk['tutar'] as num?)?.toDouble() ?? 0;
+    if (t != null && (t - eski).abs() < 0.005) return false;
+    if (!await _localDb.kurumIndirimiKaydiniSil(bekleyen['sync_id'] as int)) return false;
+    if (t == null || t <= 0) {
+      await _localDb.yerelIndirimiKaldir(localId);
+      return true;
+    }
+    await _localDb.kampanyaIndirimiYerelUygula(
+      localTicketId: localId,
+      campaignId: kid,
+      waiterId: (yuk['waiter_id'] as num?)?.toInt() ?? 0,
+      tutar: t,
+      uygulandigiAn: '${yuk['campaign_at'] ?? DateTime.now().toUtc().toIso8601String()}',
+    );
+    return true;
+  }
+
   // 21 Ara 2026 REZERVASYON (kasa): olustur / masadan kaldir. Yetki sunucuda (permissions.reservation).
   // Hata govdesi {'success': false, 'error': ...} olarak doner (ekranda gosterilir).
   Future<Map<String, dynamic>> createReservation({
@@ -2091,7 +2265,12 @@ class ApiService {
     String? agreementCode,
     double? cevrimdisiTutar, // 21 Ara 2026: cevrimdisi kurum indirimi — kasanin hesapladigi tutar (yerel adisyon + fis)
     double? cevrimdisiYuzde, // yuzde kurum indiriminde oran (yerel discount_percent aynasi)
+    int? campaignId, // 21 Ara 2026 KASA KAMPANYASI: tutar SUNUCUDA kampanyadan hesaplanir
+    String? campaignCode,
   }) async {
+    if (!_connectivity.isOnline && campaignId != null && cevrimdisiTutar != null) {
+      return _kampanyaIndirimiCevrimdisi(ticketId, campaignId, waiterId, cevrimdisiTutar);
+    }
     // 21 Ara 2026 CEVRIMDISI KURUM INDIRIMI: yalniz dogrulamasiz (kasada secilen) kurum. Yerel adisyona yazilir +
     // kuyruga 'discount' birakilir; baglanti gelince sunucu ORANI KENDISI yeniden hesaplar (otorite sunucu).
     if (!_connectivity.isOnline && agreementId != null && cevrimdisiTutar != null) {
@@ -2105,6 +2284,8 @@ class ApiService {
         if (agreementId != null) 'agreement_id': agreementId,
         if (customerPhone != null && customerPhone.trim().isNotEmpty) 'customer_phone': customerPhone.trim(),
         if (agreementCode != null && agreementCode.trim().isNotEmpty) 'agreement_code': agreementCode.trim(),
+        if (campaignId != null) 'campaign_id': campaignId,
+        if (campaignCode != null && campaignCode.trim().isNotEmpty) 'campaign_code': campaignCode.trim(),
       });
       return Map<String, dynamic>.from(response.data);
     } catch (e) {

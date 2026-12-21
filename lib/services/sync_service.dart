@@ -1157,11 +1157,20 @@ class SyncService {
         }
         Response? indResponse;
         try {
-          indResponse = await _dio!.post('/api/pos/tickets/$indServerId/discount', data: {
-            'agreement_id': payload['agreement_id'],
-            'waiter_id': payload['waiter_id'],
-            if (payload['customer_phone'] != null) 'customer_phone': payload['customer_phone'],
-          });
+          // 21 Ara 2026 KASA KAMPANYASI: kampanya kaydi campaign_id + uygulandigi an (is_offline) ile gider; sunucu
+          // tutari o anla yeniden hesaplar. Red (400) ayni sabit tutar yedegine duser (asagida, kurumla ortak).
+          indResponse = await _dio!.post('/api/pos/tickets/$indServerId/discount', data: payload['campaign_id'] != null
+              ? {
+                  'campaign_id': payload['campaign_id'],
+                  'campaign_at': payload['campaign_at'],
+                  'is_offline': true,
+                  'waiter_id': payload['waiter_id'],
+                }
+              : {
+                  'agreement_id': payload['agreement_id'],
+                  'waiter_id': payload['waiter_id'],
+                  if (payload['customer_phone'] != null) 'customer_phone': payload['customer_phone'],
+                });
         } on DioException catch (e) {
           final kod = e.response?.statusCode;
           if (kod != null && kod != 400 && kod != 404 && kod != 409) {

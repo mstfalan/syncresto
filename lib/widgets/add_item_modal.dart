@@ -11,6 +11,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 import '../services/api_service.dart';
 import '../services/indirim_yetkisi.dart';
 import '../services/parcali_indirim.dart';
+import '../services/toplu_bolme.dart';
 import '../services/quick_sale_rules.dart'; // 8 Eyl 2026: gizli hizli-satis masalari secicilerde gorunmez
 import '../services/ikram_rules.dart';
 import '../services/zayi_kurallari.dart'; // 1.7.13 ZAYI
@@ -415,7 +416,8 @@ class _AddItemModalState extends State<AddItemModal> {
       // Fable 6 Y-1: bolunmus kalem (ana + parcalar) TEK urundur — grup 1 adet, fiyat parcalarin toplami (sunucuyla ayni)
       if (it['split_parent_id'] != null || it['split_parts'] != null) {
         // Fable 7 B-O3: aynadan gelen parcalarin split_parent_id'si SUNUCU kimligi; ana satirin id'si yerel -> server_id once.
-        final kok = '${it['split_parent_id'] ?? it['server_id'] ?? it['id']}';
+        // 21 Ara 2026 (Fable D1): cevrimdisi bolmede ana sunucuda yoksa anahtar -local_id -> KalemBolme.kimlik ile ayni
+        final kok = '${it['split_parent_id'] ?? KalemBolme.kimlik(it) ?? it['id']}';
         final tutar = _safeDouble(it['unit_price']) * _safeDouble(it['quantity'], 1);
         final g = gruplar[kok];
         if (g != null) {
@@ -4149,18 +4151,33 @@ class _AddItemModalState extends State<AddItemModal> {
     }
 
     try {
+      // 21 Ara 2026 (Fable K2): kalemler verilir -> adisyonun kuyrukta bekleyen parcali odeme/bolme kaydi varsa
+      // odeme de kuyruga girer (sunucu henuz gormedigi icin dogrudan odemek cift tahsilat/yanlis yontem olurdu).
+      final odenmisPayAna = _ticketItems
+          .where((i) => i['status'] != 'cancelled' && i['payment_status'] == 'paid')
+          .fold<double>(0, (a, i) => a + _safeDouble(i['paid_discount']));
+      final kalanPaylar = ParcaliIndirim.hesapla(
+        _ticketDiscount + _comboDiscount,
+        odenmisPayAna,
+        [for (final i in unpaidItems) (id: (i['id'] as num).toInt(), deger: _safeDouble(i['unit_price']) * _safeDouble(i['quantity'], 1))],
+        unpaidIds.toSet(),
+      ).paylar;
       final result = await widget.apiService.payItems(
         ticketId: widget.ticketId,
         itemIds: unpaidIds,
         paymentMethod: paymentMethod,
         waiterId: widget.waiterId,
+        items: [for (final i in activeItems) Map<String, dynamic>.from(i as Map)],
+        paidDiscounts: kalanPaylar,
       );
 
       if (result['success'] == true) {
-        // Ödeme başarılı, şimdi ticket'ı kapat
+        // Ödeme başarılı, şimdi ticket'ı kapat (indirim: cevrimici sunucu kendi hesaplar; kuyrukta kasanin tutari)
         await widget.apiService.closeTicket(
           ticketId: widget.ticketId,
           paymentMethod: paymentMethod,
+          discountAmount: _ticketDiscount + _comboDiscount,
+          discountType: (_ticketDiscount + _comboDiscount) > 0 ? 'amount' : null,
           waiterId: widget.waiterId,
         );
         _showSuccess('Hesap kapatıldı');
@@ -4489,11 +4506,15 @@ class _AddItemModalState extends State<AddItemModal> {
       if (serverTicket != null && serverTicket['offline'] != true) {
         final id = serverTicket['id'];
         serverTicketId = id is int ? id : int.tryParse(id?.toString() ?? '');
+      } else if (serverTicket != null && serverTicket['local_id'] is int) {
+        // 21 Ara 2026 (Fable O2): internetsiz acilmis (henuz sunucuda olmayan) adisyon -> pencere YEREL kimlikle acilir;
+        // odeme/bolme kasaya yazilir + kuyruga girer, adisyon sunucuya gidince sirayla oynatilir.
+        serverTicketId = serverTicket['local_id'] as int;
       }
     } catch (_) {}
 
     if (serverTicketId == null) {
-      _showError('Adisyon henuz sunucuya senkronize edilmedi. Lutfen birkac saniye bekleyip tekrar deneyin veya internet baglantinizi kontrol edin.');
+      _showError('Adisyon bulunamadı. Lütfen birkaç saniye bekleyip tekrar deneyin.');
       return;
     }
 
@@ -8490,6 +8511,10 @@ class _PartialPaymentDialogState extends State<_PartialPaymentDialog> {
   late List<Map<String, dynamic>> _items;
   final Set<int> _selectedIds = {};
   bool _isProcessing = false;
+  // 21 Ara 2026 TOPLU BOL: bolunen her kalem {sira -> parca id}; her odemeden sonra siradaki parcalar secilir.
+  List<Map<int, int>> _topluGruplar = [];
+  int _topluN = 0;
+  int? _topluSira;
 
   double _safeDouble(dynamic value, [double defaultValue = 0]) {
     if (value == null) return defaultValue;
@@ -8609,7 +8634,17 @@ class _PartialPaymentDialogState extends State<_PartialPaymentDialog> {
         ticketId: widget.ticketId,
         itemIds: _selectedIds.toList(),
         paymentMethod: paymentMethod,
+        waiterId: widget.waiterId,
+        items: _items, // 21 Ara 2026: internetsizde yerel + kuyruk
+        paidDiscounts: yerelPaylar,
+        payKarsilastir: true, // 21 Ara 2026: pencere acikken indirim degistiyse sunucu 409 (odeme yazilmaz)
       );
+      if (result['pay_degisti'] == true) {
+        // Odeme alinmadi; pencere guncel olmayan indirimle acik -> kapat, ust ekran tazelenir, kasiyer yeniden acar
+        _showError('${result['error'] ?? 'Adisyonun indirimi değişti; ödeme alınmadı.'} Pencereyi yeniden açın.');
+        widget.onClose();
+        return;
+      }
 
       if (result['success'] == true) {
         // 21 Ara 2026: sunucunun yazdigi indirim paylari (paid_items) — yoksa ayni hesabin yerel sonucu
@@ -8638,9 +8673,12 @@ class _PartialPaymentDialogState extends State<_PartialPaymentDialog> {
             (i) => i['payment_status'] == 'paid' || IkramRules.kalemIkramMi(i));
         if (allPaid) {
           try {
+            // 21 Ara 2026: indirim kapanisa da verilir (cevrimici sunucu kendi hesaplar; cevrimdisi/kuyrukta kasanin tutari esas)
             await widget.apiService.closeTicket(
               ticketId: widget.ticketId,
               paymentMethod: paymentMethod,
+              discountAmount: widget.kapanisIndirimi,
+              discountType: widget.kapanisIndirimi > 0 ? 'amount' : null,
               waiterId: widget.waiterId,
             );
           } catch (e) {
@@ -8652,7 +8690,8 @@ class _PartialPaymentDialogState extends State<_PartialPaymentDialog> {
         // 28 Eki 2026 BOL: kismi odemede liste SUNUCUDAN tazelenir (yukaridaki yerel isaretleme
         // aninda gorunum icin kalir; sunucu kopyasi bolme + odeme durumunu tutarli tutar).
         // allPaid'de pencere zaten kapandi (onPaymentComplete pop etti) -> dokunma.
-        if (!allPaid) await _sunucudanYenile();
+        if (!allPaid && result['offline'] != true) await _sunucudanYenile(); // kuyruk yolunda yerel isaret yeter
+        if (!allPaid && mounted) _topluSiradakiniSec();
       } else {
         _showError(result['error'] ?? 'Ödeme başarısız');
       }
@@ -8699,6 +8738,7 @@ class _PartialPaymentDialogState extends State<_PartialPaymentDialog> {
         parts: secim['parts'] as int?,
         amounts: amounts,
         waiterId: widget.waiterId,
+        items: _items, // 21 Ara 2026: internetsizde yerel + kuyruk
       );
       if (!mounted) return;
       if (result['success'] == true) {
@@ -8746,6 +8786,95 @@ class _PartialPaymentDialogState extends State<_PartialPaymentDialog> {
       });
     } catch (e) {
       print('[PartialPayment] sunucudan tazeleme atlandi: $e');
+    }
+  }
+
+  /// 21 Ara 2026 TOPLU BOL: siradaki odemenin parcalarini sec (garson yalniz odeme yontemine basar).
+  void _topluSiradakiniSec() {
+    if (_topluGruplar.isEmpty) return;
+    final odenmemis = <int>{
+      for (final i in _items)
+        if (i['payment_status'] != 'paid' && i['id'] is int) i['id'] as int,
+    };
+    final r = TopluBolme.siradakiOdeme(_topluGruplar, odenmemis);
+    setState(() {
+      if (r == null) {
+        _topluGruplar = [];
+        _topluSira = null;
+        return;
+      }
+      _topluSira = r.sira;
+      _selectedIds
+        ..clear()
+        ..addAll(r.ids);
+    });
+    if (r != null) _showInfo('${r.sira}. ödeme seçildi ($_topluN kişi)');
+  }
+
+  /// Secili kalemlerin hepsi tek seferde N'ye bolunebilir mi (sunucu da ayni kurallarla denetler).
+  bool get _topluBolunebilir =>
+      _selectedIds.isNotEmpty &&
+      _selectedIds.every((id) => _items.any((i) => i['id'] == id && KalemBolme.bolunebilirMi(i)));
+
+  Future<void> _topluBol() async {
+    if (_isProcessing || !_topluBolunebilir) return;
+    final ids = _selectedIds.toList()..sort();
+    final n = await _posDialog<int>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: Text('${ids.length} ürünü kaç kişiye bölelim?', style: const TextStyle(fontSize: _St.yaziL, fontWeight: FontWeight.w800)),
+        content: Wrap(
+          spacing: _St.b12,
+          runSpacing: _St.b12,
+          children: [
+            for (var k = 2; k <= 10; k++)
+              SizedBox(
+                width: 72,
+                height: 64,
+                child: ElevatedButton(
+                  style: ElevatedButton.styleFrom(backgroundColor: _St.notr, foregroundColor: Colors.white,
+                      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(_St.yaricap))),
+                  onPressed: () => Navigator.of(ctx).pop(k),
+                  child: Text('$k', style: const TextStyle(fontSize: _St.yaziL, fontWeight: FontWeight.w800)),
+                ),
+              ),
+          ],
+        ),
+        actions: [TextButton(onPressed: () => Navigator.of(ctx).pop(), child: const Text('Vazgeç', style: TextStyle(fontSize: _St.yaziM)))],
+      ),
+    );
+    if (n == null || !mounted) return;
+    setState(() => _isProcessing = true);
+    try {
+      final result = await widget.apiService.splitItems(
+          ticketId: widget.ticketId, itemIds: ids, parts: n, waiterId: widget.waiterId, items: _items);
+      if (!mounted) return;
+      if (result['success'] == true) {
+        final items = result['items'];
+        if (items is List) {
+          setState(() {
+            _items = items
+                .whereType<Map>()
+                .where((i) => (i['status'] ?? 'active').toString() != 'cancelled')
+                .map((i) => Map<String, dynamic>.from(i))
+                .toList();
+          });
+        } else {
+          await _sunucudanYenile();
+        }
+        widget.onItemsChanged?.call();
+        _topluGruplar = TopluBolme.yanittanGruplar(result['groups']);
+        _topluN = n;
+        _topluSiradakiniSec();
+      } else {
+        _showError(result['error']?.toString() ?? 'Bölme başarısız');
+        await _sunucudanYenile();
+      }
+    } catch (e) {
+      _showError('Bölme hatası: $e');
+      await _sunucudanYenile();
+    } finally {
+      if (mounted) setState(() => _isProcessing = false);
     }
   }
 
@@ -8799,7 +8928,17 @@ class _PartialPaymentDialogState extends State<_PartialPaymentDialog> {
         ticketId: widget.ticketId,
         itemIds: unpaidIds,
         paymentMethod: paymentMethod,
+        waiterId: widget.waiterId,
+        items: _items, // 21 Ara 2026: internetsizde yerel + kuyruk
+        paidDiscounts: ParcaliIndirim.hesapla(widget.kapanisIndirimi, _odenmisPay, _odenmemisKalemler, unpaidIds.toSet()).paylar,
+        payKarsilastir: true, // 21 Ara 2026: pencere acikken indirim degistiyse sunucu 409 (odeme yazilmaz)
       );
+      if (result['pay_degisti'] == true) {
+        // Odeme alinmadi; pencere guncel olmayan indirimle acik -> kapat, ust ekran tazelenir, kasiyer yeniden acar
+        _showError('${result['error'] ?? 'Adisyonun indirimi değişti; ödeme alınmadı.'} Pencereyi yeniden açın.');
+        widget.onClose();
+        return;
+      }
 
       if (result['success'] == true) {
         // Tum urunler odendi - adisyonu kapat
@@ -8807,6 +8946,8 @@ class _PartialPaymentDialogState extends State<_PartialPaymentDialog> {
           await widget.apiService.closeTicket(
             ticketId: widget.ticketId,
             paymentMethod: paymentMethod,
+            discountAmount: widget.kapanisIndirimi,
+            discountType: widget.kapanisIndirimi > 0 ? 'amount' : null,
             waiterId: widget.waiterId,
           );
         } catch (e) {
@@ -8896,6 +9037,26 @@ class _PartialPaymentDialogState extends State<_PartialPaymentDialog> {
                       const SizedBox(width: _St.b12),
                       Text('Parçalı Ödeme', style: TextStyle(color: yazi, fontSize: _St.yaziL, fontWeight: FontWeight.w800)),
                       const Spacer(),
+                      // 21 Ara 2026 TOPLU BOL: siradaki odeme rozeti + secilenleri bol
+                      if (_topluSira != null && _topluGruplar.isNotEmpty) ...[
+                        Container(
+                          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+                          decoration: BoxDecoration(color: yazi.withOpacity(0.15), borderRadius: BorderRadius.circular(_St.yaricap)),
+                          child: Text('Ödeme $_topluSira / $_topluN', style: TextStyle(color: yazi, fontSize: _St.yaziM, fontWeight: FontWeight.w800)),
+                        ),
+                        const SizedBox(width: _St.b8),
+                      ],
+                      if (_topluBolunebilir) ...[
+                        basDugme(
+                          onTap: _isProcessing ? () {} : _topluBol,
+                          child: Row(mainAxisSize: MainAxisSize.min, children: [
+                            Icon(Icons.call_split_rounded, color: yazi, size: 22),
+                            const SizedBox(width: 6),
+                            Text('Seçilenleri Böl', style: TextStyle(color: yazi, fontSize: _St.yaziM, fontWeight: FontWeight.w700)),
+                          ]),
+                        ),
+                        const SizedBox(width: _St.b8),
+                      ],
                       // Tümünü Seç / Seçimi Kaldır
                       basDugme(
                         onTap: () => _selectedIds.length == unpaidItems.length ? _clearSelection() : _selectAll(),

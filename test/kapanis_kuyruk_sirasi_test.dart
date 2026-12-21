@@ -38,7 +38,8 @@ void main() {
       final sync = _oku('lib/services/sync_service.dart');
       final g = _arasi(sync, 'Future<bool> _processSyncItem(', 'switch (entityType)');
       // 21 Ara 2026 (Fable D-6): cevrimdisi kurum/kampanya indirimi de ayni kapidan gecer
-      expect(g.contains("(action == 'close' || action == 'void' || action == 'discount')"), isTrue);
+      // 21 Ara 2026: cevrimdisi parcali odeme / bolme de onceki kalem kaydini bekler
+      expect(g.contains("(action == 'close' || action == 'void' || action == 'discount' || action == 'pay_items' || action == 'split_items')"), isTrue);
       expect(g.contains('bekleyenKalemKaydiVar(localId, oncekiSyncId: syncId)'), isTrue);
       final bekletme = g.substring(g.indexOf('bekleyenKalemKaydiVar'));
       expect(bekletme.indexOf('return false;'), lessThan(bekletme.indexOf('markSyncFailed') < 0 ? 1 << 30 : bekletme.indexOf('markSyncFailed')));

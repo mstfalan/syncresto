@@ -8,6 +8,7 @@ import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 import 'package:uuid/uuid.dart';
 import 'ayna_printed.dart'; // 21 Eki 2026: ayna printed birlestirme kurali
 import 'ikram_rules.dart';
+import 'kalem_bolme.dart'; // 21 Ara 2026 cevrimdisi bolme
 import 'log_service.dart';
 import 'print_queue_reprint_decision.dart'; // 6 Eyl 2026: 'printing' claim / stale sure
 import 'quick_sale_rules.dart'; // 8 Eyl 2026: HIZLI SATIS bayraklari + offline ticket_number kirpma
@@ -2545,6 +2546,15 @@ class LocalDbService {
     final db = await database;
     await db.update('local_ticket_items', {'status': 'cancelled'},
         where: 'local_id = ?', whereArgs: [localItemId]);
+    // 21 Ara 2026 (Fable O3): bolunmus grubun uyesi iptal edilince sunucu GRUBU birlikte iptal eder -> yerelde de
+    // grubun tum parcalari iptal (yoksa kalan parcalar masa toplamini/cevrimdisi kapanisi sisirir).
+    try {
+      final g = await _grupUyeleri(localItemId);
+      if (g.length > 1) {
+        await db.update('local_ticket_items', {'status': 'cancelled'},
+            where: 'local_id IN (${List.filled(g.length, '?').join(',')})', whereArgs: g);
+      }
+    } catch (_) {}
     int? tid = localTicketId;
     if (tid == null) {
       final r = await db.query('local_ticket_items', columns: ['local_ticket_id'],
@@ -2553,6 +2563,35 @@ class LocalDbService {
     }
     if (tid != null) await recalcTicketTotals(tid);
   }
+
+  /// Bolunmus grubun yerel uyeleri (ana + parcalar, local_id). Grup uyesi degilse yalniz kendisi.
+  Future<List<int>> _grupUyeleri(int localItemId) async {
+    final db = await database;
+    final r = await db.query('local_ticket_items', where: 'local_id = ?', whereArgs: [localItemId], limit: 1);
+    if (r.isEmpty || r.first['split_parts'] == null) return [localItemId];
+    final row = r.first;
+    final anahtar = (row['split_parent_id'] as num?)?.toInt() ?? KalemBolme.kimlik(row);
+    if (anahtar == null) return [localItemId];
+    // Gecis ani (Fable 2. tur): ana satir sunucu id'si almis, parcalar hala -local_id tasiyor olabilir
+    final anaYerelAnahtar = row['split_parent_id'] == null ? -(row['local_id'] as int) : anahtar;
+    final uyeler = await db.query('local_ticket_items', columns: ['local_id'],
+        where: 'local_ticket_id = ? AND (split_parent_id IN (?, ?) OR (split_parent_id IS NULL AND split_parts IS NOT NULL AND (server_id = ? OR local_id = ?)))',
+        whereArgs: [row['local_ticket_id'], anahtar, anaYerelAnahtar, anahtar, -anahtar]);
+    return uyeler.map((x) => x['local_id'] as int).toList();
+  }
+
+  /// Bolunmus grubun ANA satiri (local_id) — parca iptali/tasinmasi sunucuya ana uzerinden gider.
+  Future<int?> grupAnaLocalId(int localItemId) async {
+    final db = await database;
+    final g = await _grupUyeleri(localItemId);
+    if (g.length <= 1) return null;
+    final r = await db.query('local_ticket_items', columns: ['local_id'],
+        where: 'local_id IN (${List.filled(g.length, '?').join(',')}) AND split_parent_id IS NULL', whereArgs: g, limit: 1);
+    return r.isEmpty ? null : r.first['local_id'] as int;
+  }
+
+  /// Adisyonun kuyrukta bekleyen son kalem/odeme/bolme kaydi (siralama icin, public).
+  Future<int?> sonBekleyenKalemKaydi(int localTicketId) => _lastPendingItemSyncId(localTicketId);
 
   /// 28 Eki 2026 BÖL: sunucu bölünmüş grubu BİRLİKTE iptal edince `cancelled_item_ids` (server id)
   /// döner -> yerel aynada hepsi 'cancelled' + etkilenen adisyonlar recalc. Aynada olmayan
@@ -2668,7 +2707,7 @@ class LocalDbService {
     final db = await database;
     final r = await db.rawQuery('''
       SELECT id FROM sync_queue
-       WHERE action IN ('add_item','update_item','delete_item','discount')
+       WHERE action IN ('add_item','update_item','delete_item','discount','pay_items','split_items')
          AND status IN ('pending','in_progress')
          AND (payload LIKE ? OR payload LIKE ?)
        ORDER BY id DESC LIMIT 1
@@ -2683,7 +2722,7 @@ class LocalDbService {
     final db = await database;
     final r = await db.rawQuery('''
       SELECT 1 FROM sync_queue
-       WHERE action IN ('add_item','update_item','delete_item','discount')
+       WHERE action IN ('add_item','update_item','delete_item','discount','pay_items','split_items')
          AND status IN ('pending','in_progress')
          AND retry_count < max_retries
          AND (payload LIKE ? OR payload LIKE ?)
@@ -2695,6 +2734,230 @@ class LocalDbService {
       if (oncekiSyncId != null) oncekiSyncId,
     ]);
     return r.isNotEmpty;
+  }
+
+  /// 21 Ara 2026 CEVRIMDISI PARCALI ODEME: kalemleri yerelde odenmis isaretler (yontem + indirim payi) ve kuyruga
+  /// 'pay_items' birakir. Sira: bu adisyonun son bekleyen kalem kaydina bagimli (eklenen/bolunen kalem ONCE gider);
+  /// kapanis da _lastPendingItemSyncId ile buna bagimli olur. payload 'local_ticket_id' ILK anahtar (LIKE eslesmesi).
+  Future<void> parcaliOdemeYerel({
+    required int localTicketId,
+    required List<int> kalemLocalIdler,
+    required String odemeYontemi,
+    required Map<int, double> paylar, // local_id -> indirim payi (TL)
+    int? waiterId,
+  }) async {
+    final db = await database;
+    final ticket = await getLocalTicket(localTicketId);
+    if (ticket == null) throw StateError('Adisyon bu kasada bulunamadi');
+    final dependsOn = await _lastPendingItemSyncId(localTicketId) ?? _resolveDependsOn(ticket);
+    final odenen = <int>[];
+    await db.transaction((txn) async {
+      for (final id in kalemLocalIdler) {
+        final pay = paylar[id] ?? 0.0;
+        // Fable K2: zaten odenmis kalemin yontemi/payi EZILMEZ
+        final n = await txn.update('local_ticket_items', {
+          'payment_status': 'paid',
+          'payment_method': odemeYontemi,
+          'paid_discount': pay > 0 ? pay : null,
+        }, where: "local_id = ? AND local_ticket_id = ? AND status != 'cancelled' AND COALESCE(payment_status, '') != 'paid'",
+            whereArgs: [id, localTicketId]);
+        if (n > 0) odenen.add(id);
+      }
+    });
+    if (odenen.isEmpty) throw StateError('Seçilen ürünler zaten ödenmiş');
+    kalemLocalIdler = odenen;
+    await addToSyncQueue(
+      action: 'pay_items',
+      entityType: 'ticket',
+      localId: localTicketId,
+      payload: {
+        'local_ticket_id': localTicketId,
+        'item_local_ids': kalemLocalIdler,
+        'payment_method': odemeYontemi,
+        'paid_discounts': {for (final e in paylar.entries) if (e.value > 0) '${e.key}': e.value},
+        if (waiterId != null) 'waiter_id': waiterId,
+      },
+      description: 'Masa ${ticket['table_number'] ?? ''}: Parçalı ödeme (çevrimdışı)',
+      dependsOnSyncId: dependsOn,
+    );
+  }
+
+  /// 21 Ara 2026 CEVRIMDISI BOLME (tekli + toplu): her ana kalem parcalara bolunur (sunucu _bolmeParcaKurus ile AYNI
+  /// kurus hesabi: esitte artik son parcaya); parca satirlari ana satirin kopyasi, split_parent_id = ana satirin
+  /// SUNUCU id'si (yoksa -local_id; KalemBolme.kimlik ile ayni anahtar). Kuyruga 'split_items' birakir; oynatilinca parca satirlarina sunucu id'leri
+  /// sira (split_seq) eslesmesiyle yazilir. Donus: her ana kalem icin {sira -> local_id}.
+  Future<List<Map<int, int>>> bolmeYerel({
+    required int localTicketId,
+    required List<int> anaLocalIdler,
+    required String mod, // 'equal' | 'amounts'
+    int? parca,
+    List<double>? tutarlar,
+    int? waiterId,
+  }) async {
+    final db = await database;
+    final ticket = await getLocalTicket(localTicketId);
+    if (ticket == null) throw StateError('Adisyon bu kasada bulunamadi');
+    final dependsOn = await _lastPendingItemSyncId(localTicketId) ?? _resolveDependsOn(ticket);
+    final gruplar = <Map<int, int>>[];
+    await db.transaction((txn) async {
+      for (final anaId in anaLocalIdler) {
+        final rows = await txn.query('local_ticket_items',
+            where: 'local_id = ? AND local_ticket_id = ?', whereArgs: [anaId, localTicketId], limit: 1);
+        if (rows.isEmpty) throw StateError('Ürün bulunamadı');
+        final ana = Map<String, dynamic>.from(rows.first);
+        // Sunucu combo_enabled urunu bolmez (kapanista combo hesabi bozulur) -> yerelde de bolme (kuyruk olu kalmasin)
+        if (ana['product_id'] != null) {
+          final cp = await txn.query('cached_products', columns: ['combo_enabled'], where: 'id = ?', whereArgs: [ana['product_id']], limit: 1);
+          if (cp.isNotEmpty && (cp.first['combo_enabled'] == 1 || cp.first['combo_enabled'] == true)) {
+            throw StateError('${ana['product_name'] ?? 'Ürün'}: combo ürünü bölünemez');
+          }
+        }
+        final p = KalemBolme.yerelParcalar(ana, anaId, mod, parca: parca, tutarlar: tutarlar);
+        await txn.update('local_ticket_items', p.anaGuncelleme, where: 'local_id = ?', whereArgs: [anaId]);
+        final grup = <int, int>{1: anaId};
+        for (final kopya in p.kopyalar) {
+          grup[kopya['split_seq'] as int] = await txn.insert('local_ticket_items', kopya);
+        }
+        gruplar.add(grup);
+      }
+    });
+    await recalcTicketTotals(localTicketId);
+    await addToSyncQueue(
+      action: 'split_items',
+      entityType: 'ticket',
+      localId: localTicketId,
+      payload: {
+        'local_ticket_id': localTicketId,
+        'mode': mod,
+        if (parca != null) 'parts': parca,
+        if (tutarlar != null) 'amounts': tutarlar,
+        'groups': [for (final g in gruplar) {for (final e in g.entries) '${e.key}': e.value}],
+        if (waiterId != null) 'waiter_id': waiterId,
+      },
+      description: 'Masa ${ticket['table_number'] ?? ''}: Ürün bölme (çevrimdışı)',
+      dependsOnSyncId: dependsOn,
+    );
+    return gruplar;
+  }
+
+  /// 21 Ara 2026 (Fable K1): sunucu id'si olmayan kalem icin onu sunucuya goturecek CANLI kayit var mi?
+  /// (kendi add_item'i ya da kalemi parca olarak tasiyan bekleyen split_items). Yoksa bu kaleme bagli odeme sonsuza
+  /// beklemez, kalici hata olur.
+  Future<bool> kalemIcinBekleyenKayitVar(int localTicketId, int itemLocalId, {int? haricSyncId}) async {
+    if (await pendingAddItemSyncId(itemLocalId) != null) return true;
+    final db = await database;
+    final rows = await db.query('sync_queue', columns: ['id', 'payload'],
+        where: "action = 'split_items' AND status IN ('pending','in_progress') AND local_id = ?", whereArgs: [localTicketId]);
+    for (final r in rows) {
+      if (haricSyncId != null && r['id'] == haricSyncId) continue;
+      try {
+        final p = jsonDecode(r['payload'] as String) as Map;
+        for (final g in (p['groups'] as List? ?? const [])) {
+          // Fable 2. tur K1: yalniz PARCA satirlarini (sira >= 2) bolme kaydi uretir; ana satir (sira 1) kendi
+          // add_item'iyla sunucuya gider -> ana icin bolme kaydi "canli tasiyici" SAYILMAZ.
+          if (g is Map && g.entries.any((e) => '${e.key}' != '1' && e.value is num && (e.value as num).toInt() == itemLocalId)) return true;
+        }
+      } catch (_) {}
+    }
+    return false;
+  }
+
+  /// Kaydi deneme hakkina bakmadan dogrudan 'failed' yapar (kesin red: tekrar denemenin anlami yok).
+  Future<void> markSyncKaliciFailed(int syncId, String error) async {
+    final db = await database;
+    await db.rawUpdate("UPDATE sync_queue SET status = 'failed', retry_count = max_retries, error_message = ? WHERE id = ?",
+        [error, syncId]);
+  }
+
+  /// 21 Ara 2026 (Fable K2): adisyonun kuyrukta bekleyen parcali odeme/bolme kaydi var mi? Varsa ekran sunucuyu DEGIL
+  /// yerel aynayi gosterir (sunucu henuz gormedi: odenmis kalem odenmemis, bolunmus kalem tam fiyat gorunurdu).
+  Future<bool> bekleyenOdemeBolmeVar(int localTicketId) async {
+    final db = await database;
+    final r = await db.rawQuery('''
+      SELECT 1 FROM sync_queue WHERE action IN ('pay_items','split_items') AND status IN ('pending','in_progress')
+         AND local_id = ? LIMIT 1
+    ''', [localTicketId]);
+    return r.isNotEmpty;
+  }
+
+  /// Yerel bolme grubunun parca tutarlari (sira 1..n, kurus). Satir eksikse null.
+  Future<List<int>?> grupKuruslari(Map<int, int> grup) async {
+    final db = await database;
+    final out = <int>[];
+    for (var k = 1; k <= grup.length; k++) {
+      final id = grup[k];
+      if (id == null) return null;
+      final r = await db.query('local_ticket_items', columns: ['unit_price'], where: 'local_id = ?', whereArgs: [id], limit: 1);
+      if (r.isEmpty) return null;
+      out.add(KalemBolme.kurus(KalemBolme.ondalik(r.first['unit_price'])));
+    }
+    return out;
+  }
+
+  /// 21 Ara 2026 (Fable O1): sunucunun reddettigi cevrimdisi bolme yerelde GERI ALINIR — sunucuya gitmemis parca
+  /// kopyalari silinir, ana satir parca tutarlarinin toplamina doner. Sonraki ayna sunucu gercegini yazar.
+  /// Grupta ODENMIS uye varsa geri ALINMAZ (false doner): odenmis parcayi silmek yontem dagilimini bozar
+  /// (Fable 2. tur Y2) -> kayit olu kalir, kasada hata olarak gorunur.
+  Future<bool> bolmeGeriAl(int localTicketId, List<Map<int, int>> gruplar) async {
+    final db = await database;
+    final tum = [for (final g in gruplar) ...g.values];
+    if (tum.isNotEmpty) {
+      final od = await db.query('local_ticket_items', columns: ['local_id'],
+          where: "local_id IN (${List.filled(tum.length, '?').join(',')}) AND payment_status = 'paid'", whereArgs: tum, limit: 1);
+      if (od.isNotEmpty) return false;
+    }
+    await db.transaction((txn) async {
+      for (final g in gruplar) {
+        final anaId = g[1];
+        if (anaId == null) continue;
+        var toplamK = 0;
+        var ozelVar = false;
+        for (final id in g.values) {
+          final r = await txn.query('local_ticket_items', columns: ['unit_price', 'custom_price', 'server_id'],
+              where: 'local_id = ?', whereArgs: [id], limit: 1);
+          if (r.isEmpty) continue;
+          if (id != anaId && r.first['server_id'] != null) continue; // sunucuda olan parca: dokunma
+          toplamK += KalemBolme.kurus(KalemBolme.ondalik(r.first['unit_price']));
+          if (r.first['custom_price'] != null) ozelVar = true;
+          if (id != anaId) await txn.delete('local_ticket_items', where: 'local_id = ? AND server_id IS NULL', whereArgs: [id]);
+        }
+        await txn.update('local_ticket_items', {
+          'unit_price': toplamK / 100,
+          if (ozelVar) 'custom_price': toplamK / 100,
+          'split_seq': null,
+          'split_parts': null,
+          'split_parent_id': null,
+        }, where: 'local_id = ?', whereArgs: [anaId]);
+      }
+    });
+    await recalcTicketTotals(localTicketId);
+    return true;
+  }
+
+  /// 21 Ara 2026: kuyruk oynatilinca parca satirlarina sunucu id'si yazilir (sonraki pay_items bunlari cozer).
+  Future<void> kalemSunucuIdYaz(int localId, int serverId, {int? anaSunucuId}) async {
+    final db = await database;
+    await db.update('local_ticket_items', {
+      'server_id': serverId, 'synced': 1, 'synced_at': DateTime.now().toIso8601String(),
+      if (anaSunucuId != null) 'split_parent_id': anaSunucuId,
+    }, where: 'local_id = ?', whereArgs: [localId]);
+  }
+
+  Future<int?> kalemSunucuIdi(int localId) async {
+    final db = await database;
+    final r = await db.query('local_ticket_items', columns: ['server_id'], where: 'local_id = ?', whereArgs: [localId], limit: 1);
+    return r.isEmpty ? null : (r.first['server_id'] as num?)?.toInt();
+  }
+
+  /// Dialog kalem kimliklerini yerel satira cevirir: kalem haritasinda 'local_id' varsa yerel uzay, yoksa sunucu id.
+  Future<int?> kalemLocalIdBul(int localTicketId, Map<String, dynamic> item) async {
+    if (item['local_id'] is int) return item['local_id'] as int;
+    final sid = item['id'];
+    if (sid is! int) return null;
+    final db = await database;
+    final r = await db.query('local_ticket_items', columns: ['local_id'],
+        where: 'server_id = ? AND local_ticket_id = ?', whereArgs: [sid, localTicketId], limit: 1);
+    return r.isEmpty ? null : r.first['local_id'] as int;
   }
 
   /// 21 Ara 2026 CEVRIMDISI KURUM INDIRIMI: yerel adisyona tutari yazar + kuyruga 'discount' birakir.
@@ -3343,6 +3606,17 @@ class LocalDbService {
       }
 
       // ITEM MIRROR: server item'larini server_id ile eslestir, printed durumunu KORU.
+      // 21 Ara 2026 CEVRIMDISI PARCALI ODEME/BOLME: bu adisyonun kuyrukta bekleyen kalem odemesi/bolmesi varsa kalemler
+      // sunucudan EZILMEZ (sunucu henuz gormedi; odenmis kalem odenmemis, bolunmus kalem tam fiyat gorunurdu). Kuyruk
+      // oynatilinca sonraki cekimde ayna guncellenir.
+      if (existing.isNotEmpty) {
+        final pk = await txn.rawQuery('''
+          SELECT 1 FROM sync_queue WHERE action IN ('pay_items','split_items') AND status IN ('pending','in_progress')
+             AND local_id = ? LIMIT 1
+        ''', [localTicketId]);
+        if (pk.isNotEmpty) return;
+      }
+
       final items = serverTicket['items'];
       final serverItemIds = <int>{}; // v11: hayalet-iptal temizligi icin gelen item id'leri
       bool itemIdParseSafe = true; // 🔴 Fable D1: bir item id parse edilemezse hayalet-iptal ATLA (yikim onle)
@@ -4473,7 +4747,7 @@ class LocalDbService {
   /// (ikinci yol). cancel_item olu ama JOIN ile kapali. $inClause = virgullu ticket local_id listesi.
   String _ticketScopeSyncClause(String inClause) => """
     (
-      (action IN ('create','close','void','mark_printed','mark_served') AND local_id IN ($inClause))
+      (action IN ('create','close','void','mark_printed','mark_served','discount','pay_items','split_items') AND local_id IN ($inClause))
       OR (action IN ('add_item','update_item','delete_item')
             AND CAST(json_extract(payload, '\$.local_ticket_id') AS INTEGER) IN ($inClause))
       OR (action IN ('update_item','delete_item')

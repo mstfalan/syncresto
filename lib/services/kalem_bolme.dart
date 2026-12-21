@@ -47,7 +47,14 @@ class KalemBolme {
     if (item is! Map) return null;
     // Yerel aynada server_id anahtari VAR: NULL ise (cevrimdisi eklenmis) eslesme adayi DEGIL —
     // yerel local_id bir sunucu id'siyle sayisal cakisamaz.
-    if (item.containsKey('server_id')) return tamSayi(item['server_id']);
+    // 21 Ara 2026 CEVRIMDISI BOLME: sunucuda olmayan ana satirin parcalari split_parent_id = -local_id tasir
+    // (sunucu id'leri pozitif; cakisma yok). Kuyruk oynatilinca gercek sunucu id'sine cevrilir.
+    if (item.containsKey('server_id')) {
+      final s = tamSayi(item['server_id']);
+      if (s != null) return s;
+      final l = tamSayi(item['local_id']);
+      return l != null ? -l : null;
+    }
     return tamSayi(item['id']);
   }
 
@@ -176,6 +183,55 @@ class KalemBolme {
   /// Kasiyerin yazdigi metni TL'ye cevir: "120", "120,50", "120.5", " 99 ". Binlik ayraci YOK
   /// (dokunmatik sayisal giris). Bos/bozuk/sifir/negatif/2'den fazla ondalik -> null
   /// (Web POS ile AYNI kural: ^\d+(\.\d{1,2})?$ — sessiz yuvarlama YOK).
+  /// 21 Ara 2026 CEVRIMDISI BOLME: ana satirdan parca satirlarini uretir (sunucu _kalemiBolTx ile ayni kurus kurali).
+  /// Donus: ana satirin guncellemesi (1. parca) + 2..n kopyalar; bolunemezse StateError.
+  /// [anaLocalId] yerel satir; grup anahtari ana satirin sunucu id'si, yoksa -anaLocalId (kimlik ile ayni).
+  static ({Map<String, dynamic> anaGuncelleme, List<Map<String, dynamic>> kopyalar}) yerelParcalar(
+      Map<String, dynamic> ana, int anaLocalId, String mod, {int? parca, List<double>? tutarlar}) {
+    final ad = (ana['product_name'] ?? 'Ürün').toString();
+    if (!bolunebilirMi(ana)) throw StateError('$ad bölünemez');
+    final ozel = ana['custom_price'] != null;
+    final toplamK = kurus(ondalik(ana['unit_price'])); // sunucu COALESCE(unit_price, price) ile ayni taban (Fable D6)
+    List<int>? k;
+    if (mod == 'equal') {
+      k = esitBolKurus(toplamK, parca ?? 0);
+    } else if (mod == 'amounts') {
+      final t = (tutarlar ?? const <double>[]).map(kurus).toList();
+      if (t.length >= enAzParca && t.length <= enCokParca && t.every((x) => x >= 1) &&
+          t.fold<int>(0, (a, b) => a + b) == toplamK) {
+        k = t;
+      }
+    }
+    if (k == null) throw StateError('$ad bu şekilde bölünemez');
+    final n = k.length;
+    final grupAnahtari = tamSayi(ana['server_id']) ?? -anaLocalId;
+    final guncel = <String, dynamic>{
+      'unit_price': k[0] / 100,
+      if (ozel) 'custom_price': k[0] / 100,
+      'split_seq': 1,
+      'split_parts': n,
+    };
+    final kopyalar = <Map<String, dynamic>>[];
+    for (var i = 2; i <= n; i++) {
+      kopyalar.add(Map<String, dynamic>.from(ana)
+        ..remove('local_id')
+        ..remove('id')
+        ..['server_id'] = null
+        ..['synced'] = 0
+        ..['synced_at'] = null
+        ..['unit_price'] = k[i - 1] / 100
+        ..['custom_price'] = ozel ? k[i - 1] / 100 : null
+        ..['quantity'] = 1
+        ..['split_parent_id'] = grupAnahtari
+        ..['split_seq'] = i
+        ..['split_parts'] = n
+        ..['payment_status'] = null
+        ..['payment_method'] = null
+        ..['paid_discount'] = null);
+    }
+    return (anaGuncelleme: guncel, kopyalar: kopyalar);
+  }
+
   static double? tutarAyristir(String ham) {
     var s = ham.trim().replaceAll(RegExp(r'\s'), '').replaceAll(',', '.');
     if (s.isEmpty) return null;

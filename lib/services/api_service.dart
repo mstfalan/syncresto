@@ -724,6 +724,34 @@ class ApiService {
         } catch (mirrorErr) {
           print('[API] Ticket mirror atlandi (online akis etkilenmedi): $mirrorErr');
         }
+        // 21 Ara 2026 (Fable K2): kuyrukta bu adisyonun parcali odeme/bolme kaydi bekliyorsa sunucu kopyasi BAYAT
+        // (cevrimdisi odenen kalem odenmemis gorunur -> iki kez tahsil). Kuyruk bitene kadar yerel ayna gosterilir.
+        try {
+          final t = response.data is Map ? response.data['ticket'] : null;
+          final sid = t is Map ? t['id'] : null;
+          if (sid is int) {
+            final yerel = await _localDb.getLocalTicketByServerId(sid);
+            final lid = yerel?['local_id'] as int?;
+            if (lid != null && await _localDb.bekleyenOdemeBolmeVar(lid)) {
+              final tam = await _localDb.getLocalTicket(lid);
+              if (tam != null) {
+                // Fable 2. tur Y4: sunucu adisyonunun alanlari (indirim dokumu vb.) korunur, yalniz KALEMLER yerel aynadan;
+                // kalem id'si sunucu id'si (varsa) -> cevrimici kalem islemleri (not/adet/ikram/tasima) dogru kaleme gider.
+                // Sunucuda henuz olmayan (cevrimdisi bolunmus) parca yerel id'yle kalir; 'local_id' anahtari pencereyi yerel yola alir.
+                final kalemler = [
+                  for (final i in ((tam['items'] as List?) ?? const []).whereType<Map>())
+                    {...Map<String, dynamic>.from(i), 'id': i['server_id'] ?? i['local_id']},
+                ];
+                final sunucuT = Map<String, dynamic>.from(t as Map);
+                sunucuT['items'] = kalemler;
+                sunucuT['local_id'] = lid;
+                return {...Map<String, dynamic>.from(response.data as Map), 'ticket': sunucuT};
+              }
+            }
+          }
+        } catch (e) {
+          print('[API] bekleyen odeme/bolme kontrolu atlandi: $e');
+        }
         return response.data;
       } on DioException catch (e) {
         if (e.response?.statusCode == 404) {
@@ -1202,9 +1230,20 @@ class ApiService {
     // OFFLINE — sync queue'ya delete_item (backend cancel_item) ekle
     // 🔴 7 Tem 2026 (Fable teshis): update_item ile ayni id-uzayi + guard-gorunmezlik fix'i
     // (aciklama updateTicketItem offline dalinda).
-    final delResolved = await _resolveLocalTicketAndItem(ticketId, itemId);
+    var delResolved = await _resolveLocalTicketAndItem(ticketId, itemId);
+    // 21 Ara 2026 (Fable O3): bolunmus grubun parcasi -> iptal sunucuya ANA satir uzerinden gider (sunucu grubu birlikte
+    // iptal eder; kasada bolunmus parcanin sunucu id'si olmayabilir).
+    if (delResolved.itemLocalId != null) {
+      final ana = await _localDb.grupAnaLocalId(delResolved.itemLocalId!);
+      if (ana != null && ana != delResolved.itemLocalId) {
+        final anaSid = await _localDb.kalemSunucuIdi(ana);
+        delResolved = (ticketLocalId: delResolved.ticketLocalId, ticketServerId: delResolved.ticketServerId, itemLocalId: ana, itemServerId: anaSid);
+      }
+    }
     _logService.logAction('Urun silindi (offline-queued)', details: {'ticket_id': ticketId, 'item_id': itemId, 'cancel_reason': cancelReason});
-    final delDep = delResolved.itemLocalId != null ? await _localDb.pendingAddItemSyncId(delResolved.itemLocalId!) : null;
+    // Sira: kalemin kendi eklemesine, yoksa adisyonun son bekleyen kaydina (cevrimdisi bolme/odeme once gitsin)
+    var delDep = delResolved.itemLocalId != null ? await _localDb.pendingAddItemSyncId(delResolved.itemLocalId!) : null;
+    if (delDep == null && delResolved.ticketLocalId != null) delDep = await _localDb.sonBekleyenKalemKaydi(delResolved.ticketLocalId!);
     await _localDb.enqueueServerTicketAction(
       action: 'delete_item',
       entityType: 'ticket_item',
@@ -1820,23 +1859,171 @@ class ApiService {
   }
 
   /// Parçalı ödeme - seçili ürünleri öde
+  // ==========================================================================
+  // 21 Ara 2026 CEVRIMDISI PARCALI ODEME + BOLME (Mustafa: "internetsiz calisir olayimiz gider mi?").
+  // Pencere kalemleri iki uzaydan gelebilir: cevrimici (sunucu id) ya da yerel (local_id anahtari var, id = local_id).
+  // Internet yoksa, adisyon/kalem henuz sunucuda degilse ya da bu adisyonun kuyrukta bekleyen kaydi varsa islem
+  // YERELDE yapilir + kuyruga yazilir (sira korunur); internet gelince sync_service oynatir.
+  // ==========================================================================
+  Future<({int localTicketId, Map<int, int> localIdler, int? sunucuAdisyon, Map<int, int?> sunucuIdler})?> _pencereKalemleriniCoz(
+      int ticketId, List<Map<String, dynamic>> items, List<int> secili) async {
+    final yerelUzay = items.any((i) => i['local_id'] is int);
+    int? localTicketId;
+    if (yerelUzay) {
+      final ilk = items.firstWhere((i) => i['local_ticket_id'] is int, orElse: () => const {});
+      localTicketId = ilk['local_ticket_id'] as int?;
+    } else {
+      final t = await _localDb.getLocalTicketByServerId(ticketId);
+      localTicketId = t?['local_id'] as int?;
+    }
+    if (localTicketId == null) return null;
+    final t = await _localDb.getLocalTicket(localTicketId);
+    if (t == null) return null;
+    final localIdler = <int, int>{};
+    final sunucuIdler = <int, int?>{};
+    for (final id in secili) {
+      final item = items.firstWhere((i) => i['id'] == id, orElse: () => const {});
+      if (item.isEmpty) return null;
+      final l = await _localDb.kalemLocalIdBul(localTicketId, item);
+      if (l == null) return null;
+      localIdler[id] = l;
+      sunucuIdler[id] = yerelUzay ? (item['server_id'] as num?)?.toInt() : id;
+    }
+    return (localTicketId: localTicketId, localIdler: localIdler, sunucuAdisyon: t['server_id'] as int?, sunucuIdler: sunucuIdler);
+  }
+
+  /// Bu islem kuyruk yoluna mi gitmeli? (internet yok / adisyon ya da kalem sunucuda degil / adisyonun bekleyen kaydi var)
+  Future<bool> _kuyrukYoluMu(({int localTicketId, Map<int, int> localIdler, int? sunucuAdisyon, Map<int, int?> sunucuIdler})? c) async {
+    if (!_connectivity.isOnline) return true;
+    if (c == null) return false;
+    if (c.sunucuAdisyon == null || c.sunucuIdler.values.any((v) => v == null)) return true;
+    try {
+      return await _localDb.bekleyenKalemKaydiVar(c.localTicketId);
+    } catch (_) {
+      return false;
+    }
+  }
+
+  Future<Map<String, dynamic>> _parcaliOdemeKuyruga(
+      ({int localTicketId, Map<int, int> localIdler, int? sunucuAdisyon, Map<int, int?> sunucuIdler}) c,
+      String paymentMethod, Map<int, double> paylar, int? waiterId) async {
+    try {
+      await _localDb.parcaliOdemeYerel(
+        localTicketId: c.localTicketId,
+        kalemLocalIdler: c.localIdler.values.toList(),
+        odemeYontemi: paymentMethod,
+        paylar: {for (final e in c.localIdler.entries) e.value: paylar[e.key] ?? 0.0},
+        waiterId: waiterId,
+      );
+    } on StateError catch (e) {
+      return {'success': false, 'error': e.message};
+    }
+    _logService.logAction('Parcali odeme (cevrimdisi/kuyruk)', details: {
+      'local_ticket_id': c.localTicketId, 'kalem': c.localIdler.values.toList(), 'yontem': paymentMethod,
+    });
+    if (_connectivity.isOnline) _syncService.syncPendingItems();
+    return {
+      'success': true,
+      'offline': true,
+      'paid_items': [for (final id in c.localIdler.keys) {'id': id, 'paid_discount': paylar[id] ?? 0.0}],
+    };
+  }
+
+  Future<Map<String, dynamic>> _bolmeKuyruga(
+      ({int localTicketId, Map<int, int> localIdler, int? sunucuAdisyon, Map<int, int?> sunucuIdler}) c,
+      String mod, int? parca, List<double>? tutarlar, int? waiterId) async {
+    try {
+      final gruplar = await _localDb.bolmeYerel(
+        localTicketId: c.localTicketId,
+        anaLocalIdler: c.localIdler.values.toList()..sort(),
+        mod: mod,
+        parca: parca,
+        tutarlar: tutarlar,
+        waiterId: waiterId,
+      );
+      final t = await _localDb.getLocalTicket(c.localTicketId);
+      final kalemler = ((t?['items'] as List?) ?? const [])
+          .whereType<Map>()
+          .where((i) => (i['status'] ?? '').toString() != 'cancelled')
+          .map((i) => Map<String, dynamic>.from(i))
+          .toList();
+      final tutar = {for (final i in kalemler) i['id']: i['unit_price']};
+      final groups = [
+        for (final g in gruplar)
+          {
+            'parent_id': g[1],
+            'parts': [for (final e in g.entries) {'id': e.value, 'seq': e.key, 'amount': tutar[e.value]}],
+          },
+      ];
+      _logService.logAction('Urun bolme (cevrimdisi/kuyruk)', details: {'local_ticket_id': c.localTicketId, 'mod': mod, 'parca': parca});
+      if (_connectivity.isOnline) _syncService.syncPendingItems();
+      return {
+        'success': true,
+        'offline': true,
+        'items': kalemler,
+        'groups': groups,
+        'parts': groups.isNotEmpty ? groups.first['parts'] : const [],
+        'parent_id': groups.isNotEmpty ? groups.first['parent_id'] : null,
+      };
+    } on StateError catch (e) {
+      return {'success': false, 'error': e.message};
+    }
+  }
+
   Future<Map<String, dynamic>> payItems({
     required int ticketId,
     required List<int> itemIds,
     required String paymentMethod,
     int? waiterId,
+    List<Map<String, dynamic>>? items, // 21 Ara 2026: verilirse cevrimdisi/kuyruk yolu acilir
+    Map<int, double>? paidDiscounts, // pencere kimligi -> indirim payi (kasa hesabi; cevrimdisinda sunucuya aynen)
+    bool payKarsilastir = false, // 21 Ara 2026: yalniz parcali odeme penceresi (ana kapanis kilitlenmesin)
   }) async {
-    if (!_connectivity.isOnline) {
+    ({int localTicketId, Map<int, int> localIdler, int? sunucuAdisyon, Map<int, int?> sunucuIdler})? c;
+    if (items != null) {
+      try {
+        c = await _pencereKalemleriniCoz(ticketId, items, itemIds);
+      } catch (e) {
+        print('[API] payItems yerel cozum hatasi: $e');
+      }
+      if (await _kuyrukYoluMu(c)) {
+        if (c == null) return {'success': false, 'error': 'Bu adisyon kasada kayıtlı değil — internet gelince tekrar deneyin'};
+        return _parcaliOdemeKuyruga(c, paymentMethod, paidDiscounts ?? const {}, waiterId);
+      }
+    } else if (!_connectivity.isOnline) {
       return {'success': false, 'error': 'Parçalı ödeme için internet gerekli'};
     }
+    // Cevrimici: yerel uzaydaki kimlikler sunucu kimligine cevrilir
+    final gercekAdisyon = (c != null && items!.any((i) => i['local_id'] is int)) ? c.sunucuAdisyon! : ticketId;
+    final gercekKalemler = (c != null && items!.any((i) => i['local_id'] is int))
+        ? itemIds.map((id) => c!.sunucuIdler[id]!).toList()
+        : itemIds;
     try {
-      final response = await _dio.post('/api/pos/tickets/$ticketId/pay-items', data: {
-        'item_ids': itemIds,
+      final response = await _dio.post('/api/pos/tickets/$gercekAdisyon/pay-items', data: {
+        'item_ids': gercekKalemler,
         'payment_method': paymentMethod,
         if (waiterId != null) 'waiter_id': waiterId,
+        'indirim_payi': true, // 21 Ara 2026: bu surum indirim payini tahsil eder -> sunucu payi yazsin (eski surum yazdirmaz)
+        // 21 Ara 2026: kasanin onayda gosterdigi pay; pencere acikken indirim degistiyse sunucu odemeyi YAZMAZ (409 pay_degisti)
+        if (payKarsilastir && paidDiscounts != null)
+          'beklenen_pay': (itemIds.fold<double>(0, (a, id) => a + (paidDiscounts[id] ?? 0)) * 100).round() / 100,
       });
-      return response.data;
+      final data = response.data;
+      // Yerel uzayda acilmis pencere: sunucu paylarini pencere kimliklerine geri cevir
+      if (data is Map && c != null && items!.any((i) => i['local_id'] is int) && data['paid_items'] is List) {
+        final geri = {for (final e in c.sunucuIdler.entries) if (e.value != null) e.value!: e.key};
+        data['paid_items'] = [
+          for (final x in (data['paid_items'] as List).whereType<Map>())
+            {'id': geri[(x['id'] as num?)?.toInt()] ?? x['id'], 'paid_discount': x['paid_discount']},
+        ];
+      }
+      return data is Map<String, dynamic> ? data : Map<String, dynamic>.from(data as Map);
     } on DioException catch (e) {
+      // Ag hatasi (yanit yok) + yerel kayit var -> kuyruk yolu. Sunucu odenmis kalemi tekrar odemez (oynatma guvenli).
+      if (e.response == null && c != null) {
+        print('[API] payItems ag hatasi -> kuyruk yolu: ${e.message}');
+        return _parcaliOdemeKuyruga(c, paymentMethod, paidDiscounts ?? const {}, waiterId);
+      }
       print('[API] payItems hatası: status=${e.response?.statusCode} body=${e.response?.data}');
       String errorMsg;
       if (e.response?.statusCode == 404) {
@@ -1846,7 +2033,9 @@ class ApiService {
             ? (e.response!.data['error']?.toString() ?? 'Odeme basarisiz')
             : (e.message ?? 'Odeme basarisiz');
       }
-      return {'success': false, 'error': errorMsg};
+      // 21 Ara 2026: 409 pay_degisti = pencere acikken indirim degisti, odeme YAZILMADI -> pencere kapatilip tazelenir
+      final payDegisti = e.response?.statusCode == 409 && e.response?.data is Map && e.response!.data['pay_degisti'] == true;
+      return {'success': false, 'error': errorMsg, if (payDegisti) 'pay_degisti': true};
     }
   }
 
@@ -1864,12 +2053,29 @@ class ApiService {
     int? parts,
     List<double>? amounts,
     int? waiterId,
+    List<Map<String, dynamic>>? items, // 21 Ara 2026: verilirse cevrimdisi/kuyruk yolu acilir
   }) async {
-    if (!_connectivity.isOnline) {
+    var gercekAdisyon = ticketId, gercekKalem = itemId;
+    if (items != null) {
+      ({int localTicketId, Map<int, int> localIdler, int? sunucuAdisyon, Map<int, int?> sunucuIdler})? c;
+      try {
+        c = await _pencereKalemleriniCoz(ticketId, items, [itemId]);
+      } catch (e) {
+        print('[API] splitItem yerel cozum hatasi: $e');
+      }
+      if (await _kuyrukYoluMu(c)) {
+        if (c == null) return {'success': false, 'error': 'Bu adisyon kasada kayıtlı değil — internet gelince tekrar deneyin'};
+        return _bolmeKuyruga(c, mode, parts, amounts, waiterId);
+      }
+      if (c != null && items.any((i) => i['local_id'] is int)) {
+        gercekAdisyon = c.sunucuAdisyon!;
+        gercekKalem = c.sunucuIdler[itemId]!;
+      }
+    } else if (!_connectivity.isOnline) {
       return {'success': false, 'error': 'Bölme için internet gerekli'};
     }
     try {
-      final response = await _dio.post('/api/pos/tickets/$ticketId/items/$itemId/split', data: {
+      final response = await _dio.post('/api/pos/tickets/$gercekAdisyon/items/$gercekKalem/split', data: {
         'mode': mode,
         if (parts != null) 'parts': parts,
         // TL, 2 ondalık (sözleşme): 33.333… gibi değer gitmesin, sunucu kuruş eşitliği arar.
@@ -1900,6 +2106,64 @@ class ApiService {
         errorMsg = e.message ?? 'Bölme başarısız';
       }
       return {'success': false, 'error': errorMsg};
+    }
+  }
+
+  /// 21 Ara 2026 TOPLU BOL: secili kalemlerin HER BIRI [parts]'a esit bolunur (sunucuda tek islem; biri
+  /// bolunemezse hicbiri bolunmez, mesajda urun adi). Yalniz cevrimici. Yanit: {success, parts, groups, items}.
+  Future<Map<String, dynamic>> splitItems({
+    required int ticketId,
+    required List<int> itemIds,
+    required int parts,
+    int? waiterId,
+    List<Map<String, dynamic>>? items, // verilirse cevrimdisi/kuyruk yolu acilir
+  }) async {
+    var gercekAdisyon = ticketId;
+    var gercekKalemler = itemIds;
+    if (items != null) {
+      ({int localTicketId, Map<int, int> localIdler, int? sunucuAdisyon, Map<int, int?> sunucuIdler})? c;
+      try {
+        c = await _pencereKalemleriniCoz(ticketId, items, itemIds);
+      } catch (e) {
+        print('[API] splitItems yerel cozum hatasi: $e');
+      }
+      if (await _kuyrukYoluMu(c)) {
+        if (c == null) return {'success': false, 'error': 'Bu adisyon kasada kayıtlı değil — internet gelince tekrar deneyin'};
+        return _bolmeKuyruga(c, 'equal', parts, null, waiterId);
+      }
+      if (c != null && items.any((i) => i['local_id'] is int)) {
+        gercekAdisyon = c.sunucuAdisyon!;
+        gercekKalemler = itemIds.map((id) => c!.sunucuIdler[id]!).toList();
+      }
+    } else if (!_connectivity.isOnline) {
+      return {'success': false, 'error': 'Bölme için internet gerekli'};
+    }
+    try {
+      final response = await _dio.post('/api/pos/tickets/$gercekAdisyon/items/split-bulk', data: {
+        'item_ids': gercekKalemler,
+        'parts': parts,
+        if (waiterId != null) 'waiter_id': waiterId,
+      });
+      final data = response.data;
+      if (data is Map<String, dynamic>) {
+        if (data['success'] == true) {
+          _logService.logAction('Ürünler toplu bölündü', details: {
+            'ticket_id': ticketId, 'item_ids': itemIds, 'parts': parts,
+          });
+        }
+        return data;
+      }
+      return {'success': false, 'error': 'Sunucudan beklenmeyen yanıt'};
+    } on DioException catch (e) {
+      print('[API] splitItems hatası: status=${e.response?.statusCode} body=${e.response?.data}');
+      final body = e.response?.data;
+      final sunucuMesaji = body is Map ? body['error']?.toString() : null;
+      return {
+        'success': false,
+        'error': (sunucuMesaji != null && sunucuMesaji.trim().isNotEmpty) ? sunucuMesaji : (e.message ?? 'Bölme başarısız'),
+      };
+    } catch (e) {
+      return {'success': false, 'error': 'Bölme başarısız: $e'};
     }
   }
 
@@ -1962,6 +2226,15 @@ class ApiService {
         // Online başarısızsa (ağ/beklenmeyen) offline akışa düş
       }
     }
+
+    // 21 Ara 2026 (Fable O3): bolunmus grubun parcasi internetsizken TASINMAZ (sunucu grubu birlikte tasir; yerelde tek
+    // satir tasinir ve parcanin sunucu id'si olmayabilir -> yanlis/olmayan kaleme gider).
+    try {
+      final rs = await _resolveLocalTicketAndItem(ticketId, itemId);
+      if (rs.itemLocalId != null && await _localDb.grupAnaLocalId(rs.itemLocalId!) != null) {
+        return {'success': false, 'error': 'Bölünmüş ürün internet yokken taşınamaz'};
+      }
+    } catch (_) {}
 
     // OFFLINE: Lokal'de taşı + sync_queue'ya ekle
     try {

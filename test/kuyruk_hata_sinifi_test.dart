@@ -37,9 +37,17 @@ void main() {
   test('sync_service: istisna yollarinin hepsi _hataIsle uzerinden; tur yalniz ulasilamazsa kesilir', () {
     final s = File('lib/services/sync_service.dart').readAsStringSync().replaceAll('\r\n', '\n');
     expect(RegExp(r'markSyncFailed\(syncId, e\.toString\(\)\)').allMatches(s).length, 1);
-    expect(RegExp(r'await _hataIsle\(syncId, e\);').allMatches(s).length, 7);
+    expect(RegExp(r'await _hataIsle\(syncId, e\);').allMatches(s).length, 9); // 21 Ara 2026: + pay_items / split_items oynatma
     expect(RegExp(r'if \(_geciciHataBuTur\) break;').allMatches(s).length, 2);
     expect(s.contains("markSyncFailed(syncId, 'add_item success!=true')"), isTrue);
     expect(s.contains('suruyorUrunKaydiSayaci() > 0'), isTrue);
+  });
+  test('pay_items: yanitli 5xx -> ilk 5xx\'ten itibaren 30 dk deneme hakki yemez, tur kesilmez', () {
+    final s = File('lib/services/sync_service.dart').readAsStringSync().replaceAll('\r\n', '\n');
+    expect(s.contains('if (sc != null && sc >= 500 && sc <= 599) {'), isTrue);
+    expect(s.contains("static const _ilk5xxEtiketi = 'GECICI5XX@';"), isTrue);
+    expect(s.contains('DateTime.now().difference(ilk).inMinutes < 30'), isTrue);
+    // siniflandirma DAR kalir: yanitli 503 genel olarak bedava degil
+    expect(kuyrukHatasiGeciciMi(_d(DioExceptionType.badResponse, sc: 503)), isFalse);
   });
 }

@@ -137,7 +137,7 @@ Future<void> enrichLeaseReflection(Database db,
 // Ortak ticket-scope clause (uretimdeki _ticketScopeSyncClause ile BIREBIR).
 String ticketScopeSyncClause(String inClause) => """
   (
-    (action IN ('create','close','void','mark_printed','mark_served') AND local_id IN ($inClause))
+    (action IN ('create','close','void','mark_printed','mark_served','discount','pay_items','split_items') AND local_id IN ($inClause))
     OR (action IN ('add_item','update_item','delete_item')
           AND CAST(json_extract(payload, '\$.local_ticket_id') AS INTEGER) IN ($inClause))
     OR (action IN ('update_item','delete_item')

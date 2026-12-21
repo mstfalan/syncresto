@@ -1,3 +1,4 @@
+import 'kalem_bolme.dart'; // 21 Ara 2026 cevrimdisi bolme oynatma
 import 'dart:async';
 import 'dart:convert';
 import 'dart:math';
@@ -847,6 +848,256 @@ class SyncService {
     return false;
   }
 
+  /// 21 Ara 2026 CEVRIMDISI BOLME oynatma: ana kalemlerin sunucu id'leri cozulur (yoksa bekler), tekli bolme
+  /// /items/:id/split (esit/tutar), coklu /items/split-bulk (esit) — ikisi de is_offline. Yanit kaybolup tekrar
+  /// gelinirse sunucu ayni parcalari doner (tekli 409 govdesi, toplu is_offline idempotent). Parca satirlarina sira
+  /// eslesmesiyle sunucu id'si yazilir (sonraki pay_items bunlari cozer).
+  Future<bool> _bolmeOynat(int? localId, Map<String, dynamic> payload, int syncId) async {
+    final sid = await _resolveServerTicketId(localId, syncId);
+    if (sid == null) {
+      if (await _failIfParentDead(syncId, 'split_items')) return false;
+      return false;
+    }
+    final gruplar = <Map<int, int>>[];
+    for (final g in (payload['groups'] as List? ?? const [])) {
+      if (g is! Map) continue;
+      gruplar.add({for (final e in g.entries) int.parse('${e.key}'): (e.value as num).toInt()});
+    }
+    if (gruplar.isEmpty) {
+      await _localDb.markSyncComplete(syncId);
+      return true;
+    }
+    final anaSunucu = <int>[];
+    for (final g in gruplar) {
+      final s = await _localDb.kalemSunucuIdi(g[1]!);
+      if (s == null) {
+        // Fable K1: kalemi sunucuya goturecek canli kayit yoksa sonsuza bekleme -> kalici hata + yerel bolmeyi geri al
+        if (localId != null && !await _localDb.kalemIcinBekleyenKayitVar(localId, g[1]!, haricSyncId: syncId)) {
+          await _bolmeKaliciHata(syncId, localId, gruplar, 'ana kalem sunucuya hic gitmedi');
+          return false;
+        }
+        print('[Sync] Bolme: ana kalem henuz sunucuda yok, bekleniyor');
+        return false;
+      }
+      anaSunucu.add(s);
+    }
+    // sunucu ana id -> {sira -> sunucu parca id}
+    final eslesme = <int, Map<int, int>>{};
+    void partsOku(int anaId, dynamic parts) {
+      if (parts is! List) return;
+      final m = <int, int>{};
+      for (final p in parts.whereType<Map>()) {
+        final id = (p['id'] as num?)?.toInt();
+        final seq = (p['seq'] as num?)?.toInt();
+        if (id != null && seq != null) m[seq] = id;
+      }
+      eslesme[anaId] = m;
+    }
+    try {
+      if (gruplar.length == 1) {
+        try {
+          final r = await _dio!.post('/api/pos/tickets/$sid/items/${anaSunucu.first}/split', data: {
+            'mode': payload['mode'] ?? 'equal',
+            if (payload['parts'] != null) 'parts': payload['parts'],
+            if (payload['amounts'] != null) 'amounts': payload['amounts'],
+            if (payload['waiter_id'] != null) 'waiter_id': payload['waiter_id'],
+            'is_offline': true,
+          });
+          partsOku(anaSunucu.first, r.data is Map ? r.data['parts'] : null);
+        } on DioException catch (e) {
+          final body = e.response?.data;
+          if (e.response?.statusCode == 409 && body is Map && body['parts'] is List) {
+            // Fable O6: onceki deneme sunucuda gecmis OLABILIR — yalniz parca sayisi ve tutarlar AYNIysa kabul
+            final sp = (body['parts'] as List).whereType<Map>().toList();
+            final yerelK = await _localDb.grupKuruslari(gruplar.first);
+            final sunucuK = <int>[];
+            for (var k = 1; k <= sp.length; k++) {
+              final p = sp.firstWhere((x) => (x['seq'] as num?)?.toInt() == k, orElse: () => const {});
+              sunucuK.add(KalemBolme.kurus(KalemBolme.ondalik(p['amount'])));
+            }
+            if (yerelK == null || yerelK.length != sunucuK.length || !_listeEsit(yerelK, sunucuK)) {
+              await _bolmeKaliciHata(syncId, localId, gruplar, 'kalem sunucuda baska sekilde bolunmus');
+              return false;
+            }
+            partsOku(anaSunucu.first, body['parts']);
+          } else {
+            rethrow;
+          }
+        }
+      } else {
+        final r = await _dio!.post('/api/pos/tickets/$sid/items/split-bulk', data: {
+          'item_ids': anaSunucu,
+          'parts': payload['parts'],
+          if (payload['waiter_id'] != null) 'waiter_id': payload['waiter_id'],
+          'is_offline': true,
+        });
+        final groups = r.data is Map ? r.data['groups'] : null;
+        if (groups is List) {
+          for (final g in groups.whereType<Map>()) {
+            final pid = (g['parent_id'] as num?)?.toInt();
+            if (pid != null) partsOku(pid, g['parts']);
+          }
+        }
+      }
+    } catch (e) {
+      print('[Sync] Bolme oynatma hatasi: $e');
+      _logService.logSyncError('Cevrimdisi bolme sync hatasi', operation: 'split_items', error: e);
+      // Sunucu kesin reddetti (4xx: kapali adisyon / odenmis-iptal-fisi kesilmis kalem / farkli bolme) -> tekrar
+      // denemenin anlami yok: kalici hata + yerel bolmeyi geri al (yetim parca kalmasin). 5xx/ag -> olagan deneme.
+      final sc = e is DioException ? e.response?.statusCode : null;
+      // 401/403/408/429 gecici olabilir (oturum/hiz siniri) -> olagan deneme; digger 4xx kesin red
+      if (sc != null && sc >= 400 && sc < 500 && sc != 401 && sc != 403 && sc != 408 && sc != 429) {
+        await _bolmeKaliciHata(syncId, localId, gruplar, 'sunucu reddetti ($sc)');
+        return false;
+      }
+      await _hataIsle(syncId, e);
+      return false;
+    }
+    // Fable K1: once TUM parcalarin eslestigini dogrula; eksik varsa hicbirini yazma (yarim eslesme yok)
+    for (var i = 0; i < gruplar.length; i++) {
+      final m = eslesme[anaSunucu[i]] ?? const <int, int>{};
+      if (m.length != gruplar[i].length || gruplar[i].keys.any((k) => k != 1 && m[k] == null)) {
+        await _bolmeKaliciHata(syncId, localId, gruplar, 'parcalar sunucuyla eslesmedi');
+        return false;
+      }
+    }
+    for (var i = 0; i < gruplar.length; i++) {
+      final m = eslesme[anaSunucu[i]]!;
+      for (final e in gruplar[i].entries) {
+        if (e.key == 1) continue;
+        await _localDb.kalemSunucuIdYaz(e.value, m[e.key]!, anaSunucuId: anaSunucu[i]);
+      }
+    }
+    await _localDb.markSyncComplete(syncId);
+    _logService.logSync('Cevrimdisi bolme sync basarili', operation: 'split_items', count: gruplar.length);
+    return true;
+  }
+
+  static bool _listeEsit(List<int> a, List<int> b) {
+    for (var i = 0; i < a.length; i++) {
+      if (a[i] != b[i]) return false;
+    }
+    return true;
+  }
+
+  Future<void> _bolmeKaliciHata(int syncId, int? localId, List<Map<int, int>> gruplar, String neden) async {
+    // Fable 2. tur Y1: kesin red -> kayit DOGRUDAN failed (tekrar denenip sunucuda gecerse yerel geri alma ile celismesin)
+    await _localDb.markSyncKaliciFailed(syncId, 'Cevrimdisi bolme: $neden');
+    _logService.logSyncError('Cevrimdisi bolme kalici basarisiz: $neden', operation: 'split_items');
+    if (localId != null) {
+      try {
+        final geri = await _localDb.bolmeGeriAl(localId, gruplar);
+        if (!geri) {
+          _logService.logSyncError('Cevrimdisi bolme geri alinmadi: grupta odenmis parca var — adisyonu kontrol edin (local=$localId)',
+              operation: 'split_items');
+        }
+      } catch (e) {
+        _logService.logSyncError('Cevrimdisi bolme geri alinamadi', operation: 'split_items', error: e);
+      }
+    }
+  }
+
+  /// 21 Ara 2026 CEVRIMDISI PARCALI ODEME oynatma: kalem sunucu id'leri cozulur (eklenen/bolunen kalem once gider,
+  /// yoksa bekler); kasanin tahsil ettigi indirim paylari is_offline ile AYNEN yazilir. Sunucu odenmis kalemi tekrar
+  /// odemez (tekrar oynatma guvenli). 404 = adisyon yok -> tamam sayilir (kapanis ile ayni ilke).
+  Future<bool> _parcaliOdemeOynat(int? localId, Map<String, dynamic> payload, int syncId) async {
+    final sid = await _resolveServerTicketId(localId, syncId);
+    if (sid == null) {
+      if (await _failIfParentDead(syncId, 'pay_items')) return false;
+      return false;
+    }
+    final yerel = (payload['item_local_ids'] as List? ?? const []).map((x) => (x as num).toInt()).toList();
+    final paylar = (payload['paid_discounts'] is Map) ? payload['paid_discounts'] as Map : const {};
+    final sunucuIdler = <int>[];
+    final sunucuPaylar = <String, double>{};
+    for (final l in yerel) {
+      final s = await _localDb.kalemSunucuIdi(l);
+      if (s == null) {
+        // Fable K1: kalemi sunucuya goturecek canli kayit yoksa sonsuza bekleme -> kalici hata (kapanis bundan olmez)
+        if (localId == null || !await _localDb.kalemIcinBekleyenKayitVar(localId, l)) {
+          await _localDb.markSyncFailed(syncId, 'Parcali odeme: kalem sunucuya hic gitmedi (local=$l)');
+          _logService.logSyncError('Cevrimdisi parcali odeme kalici basarisiz: kalem sunucuda yok', operation: 'pay_items');
+          return false;
+        }
+        print('[Sync] Parcali odeme: kalem henuz sunucuda yok, bekleniyor');
+        return false;
+      }
+      sunucuIdler.add(s);
+      final p = paylar['$l'];
+      if (p is num && p > 0) sunucuPaylar['$s'] = p.toDouble();
+    }
+    if (sunucuIdler.isEmpty) {
+      await _localDb.markSyncComplete(syncId);
+      return true;
+    }
+    try {
+      final r = await _dio!.post('/api/pos/tickets/$sid/pay-items', data: {
+        'item_ids': sunucuIdler,
+        'payment_method': payload['payment_method'] ?? 'cash',
+        if (payload['waiter_id'] != null) 'waiter_id': payload['waiter_id'],
+        'paid_discounts': sunucuPaylar,
+        'is_offline': true,
+      });
+      // Fable O4: sunucunun odedigi kalem sayisi istenenden azsa (kalem iptal/tasindi ya da zaten odenmis) IZ birak
+      final pi = r.data is Map ? r.data['paid_items'] : null;
+      if (pi is List && pi.length < sunucuIdler.length) {
+        _logService.logSyncError(
+            'Cevrimdisi parcali odeme: ${sunucuIdler.length} kalemden ${pi.length} tanesi odendi (digerleri iptal/tasinmis ya da zaten odenmis)',
+            operation: 'pay_items');
+      }
+    } on DioException catch (e) {
+      final sc = e.response?.statusCode;
+      if (sc == 404 || sc == 409) {
+        // 404 adisyon yok / 409 adisyon baska yerde kapanmis: kasanin tahsilati kayitli kalir, kuyruk kilitlenmez
+        await _localDb.markSyncComplete(syncId);
+        if (sc == 409) {
+          _logService.logSyncError('Cevrimdisi parcali odeme: adisyon sunucuda kapali (409) — tahsilat kasada, sunucuya yazilmadi', operation: 'pay_items');
+        } else {
+          _logService.logSync('Parcali odeme 404 (adisyon yok) tamam sayildi', operation: 'pay_items', count: 1);
+        }
+        return true;
+      }
+      // 21 Ara 2026 (paket denetimi 2-3 O-1): pay-items tekrara DAYANIKLI (sunucu odenmis kalemi yeniden odemez, PAVO/Odeal
+      // yalniz yeni odenen satirlara gider) -> yanitli 5xx (503 yazilmadi, nginx 502/504, restart penceresi) ILK 5xx'ten
+      // itibaren 30 dk deneme hakki yemez (yoksa ~30 sn'de olur, kapanis tek yontemle gider, nakit/kart kayar).
+      // Tur KESILMEZ (kalici hata kuyrugun geri kalanini kilitlemesin); 30 dk sonra normal sayima doner.
+      if (sc != null && sc >= 500 && sc <= 599) {
+        final ilk = await _ilk5xxZamani(syncId);
+        if (ilk == null || DateTime.now().difference(ilk).inMinutes < 30) {
+          final damga = (ilk ?? DateTime.now()).toIso8601String();
+          await _localDb.markSyncGecici(syncId, '$_ilk5xxEtiketi$damga| HTTP $sc');
+          _logService.logSyncError('Cevrimdisi parcali odeme: sunucu $sc verdi, tekrar denenecek', operation: 'pay_items');
+          return false;
+        }
+      }
+      _logService.logSyncError('Cevrimdisi parcali odeme sync hatasi', operation: 'pay_items', error: e);
+      await _hataIsle(syncId, e);
+      return false;
+    }
+    await _localDb.markSyncComplete(syncId);
+    _logService.logSync('Cevrimdisi parcali odeme sync basarili', operation: 'pay_items', count: sunucuIdler.length);
+    return true;
+  }
+
+  static const _ilk5xxEtiketi = 'GECICI5XX@';
+
+  /// pay_items kaydinin ILK 5xx zamani (error_message damgasi). Damga yoksa null (ilk 5xx bu).
+  /// Okunamazsa simdiki zamanin 31 dk oncesi doner -> normal sayima duser (sonsuz bekleme olmaz).
+  Future<DateTime?> _ilk5xxZamani(int syncId) async {
+    try {
+      final db = await _localDb.database;
+      final r = await db.query('sync_queue', columns: ['error_message'], where: 'id = ?', whereArgs: [syncId], limit: 1);
+      if (r.isEmpty) return DateTime.now().subtract(const Duration(minutes: 31));
+      final m = (r.first['error_message'] ?? '').toString();
+      if (!m.startsWith(_ilk5xxEtiketi)) return null;
+      final son = m.indexOf('|');
+      final t = DateTime.tryParse(m.substring(_ilk5xxEtiketi.length, son < 0 ? m.length : son));
+      return t ?? DateTime.now().subtract(const Duration(minutes: 31));
+    } catch (_) {
+      return DateTime.now().subtract(const Duration(minutes: 31));
+    }
+  }
+
   Future<void> syncPendingItems() async {
     if (_isSyncing || _dio == null) return;
     if (!_connectivity.isOnline) return;
@@ -1024,6 +1275,12 @@ class SyncService {
     }
 
     final status = result.first['status'] as String?;
+    // 21 Ara 2026 (Fable O1): olu parcali odeme/bolme kaydi kapanisi/indirimi OLDURMEZ (kasa parayi aldi; kapanis
+    // gitmezse adisyon sunucuda acik kalir). Ona bagli odeme ise kalem kontrolunde (K1) kalici hataya duser.
+    if ((status == 'failed' || status == 'dead_letter') &&
+        (result.first['action'] == 'pay_items' || result.first['action'] == 'split_items')) {
+      return true;
+    }
     return status == 'completed';
   }
 
@@ -1042,7 +1299,7 @@ class SyncService {
     // yaziliyordu (final_total eksik). Bu adisyonun kendinden once kuyruga girmis bekleyen kalem kaydi varsa
     // kapanis/iptal bu tur BEKLER (hata sayilmaz, deneme hakki yemez). failed/dead_letter kalem kilitlemez.
     // 21 Ara 2026 (Fable D-6): cevrimdisi kurum indirimi de ayni kapidan gecer (onceki kalem beklerken eksik kalemle gitmesin).
-    if (entityType == 'ticket' && (action == 'close' || action == 'void' || action == 'discount') && localId != null) {
+    if (entityType == 'ticket' && (action == 'close' || action == 'void' || action == 'discount' || action == 'pay_items' || action == 'split_items') && localId != null) {
       try {
         // Fable 5: ApiService'te kaydi SUREN (henuz kuyruga yazilmamis) ekleme varsa da bekle.
         if (suruyorUrunKaydiSayaci() > 0 ||
@@ -1195,6 +1452,12 @@ class SyncService {
         }
         _logService.logSyncError('Ticket close sync basarisiz', operation: 'ticket_close');
         return false;
+
+      case 'split_items':
+        return await _bolmeOynat(localId, payload, syncId);
+
+      case 'pay_items':
+        return await _parcaliOdemeOynat(localId, payload, syncId);
 
       case 'discount':
         // 21 Ara 2026 CEVRIMDISI KURUM INDIRIMI: kasada uygulanan kurum indirimini sunucuya iletir. Oran/tutar
@@ -1467,7 +1730,9 @@ class SyncService {
     final depId = row.isNotEmpty ? row.first['depends_on_sync_id'] as int? : null;
     if (depId == null) return false; // bagimliligi yok -> bu helper karar veremez
     final parent = await db.query('sync_queue',
-        columns: ['status'], where: 'id = ?', whereArgs: [depId], limit: 1);
+        columns: ['status', 'action'], where: 'id = ?', whereArgs: [depId], limit: 1);
+    // 21 Ara 2026 (Fable O1): olu pay_items/split_items cocugu oldurmez (_isDependencyCompleted ile ayni)
+    if (parent.isNotEmpty && (parent.first['action'] == 'pay_items' || parent.first['action'] == 'split_items')) return false;
     final parentGone = parent.isEmpty;
     final parentDead = parent.isNotEmpty &&
         (parent.first['status'] == 'dead_letter' || parent.first['status'] == 'failed');

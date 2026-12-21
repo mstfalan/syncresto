@@ -915,6 +915,11 @@ class SyncService {
         if (await _processSyncItem(item)) completedSyncIds.add(item['id'] as int);
       }
 
+      // 21 Ara 2026 (Fable 6 O-1): cevrimdisi kayitlar sunucuda indirimi olceklemez (cevrimdisi kapanista kasanin
+      // tahsil ettigi tutar esas). Kapanisi kuyrukta OLMAYAN, hala acik adisyonlarda oynatma bitince indirim guncel
+      // kalemlerle tazelenir -> ekran ile cevrimici kapanis ayni tutari gorur.
+      if (!_geciciHataBuTur && completedSyncIds.isNotEmpty) await _indirimleriTazele(allPending, completedSyncIds);
+
       print('[Sync] Tüm işlemler tamamlandı');
 
       if (completedSyncIds.isNotEmpty) {
@@ -931,6 +936,51 @@ class SyncService {
       _logService.logSyncError('Sync islemi basarisiz', operation: 'sync_pending', error: e);
     } finally {
       _isSyncing = false;
+    }
+  }
+
+  Future<void> _indirimleriTazele(List<Map<String, dynamic>> turBasi, Set<int> tamamlanan) async {
+    try {
+      int? yerelAdisyon(Map<String, dynamic> it) {
+        final p = _parsePayload(it['payload'] as String? ?? '{}');
+        final v = p['local_ticket_id'];
+        if (v is num) return v.toInt();
+        return it['entity_type'] == 'ticket' ? it['local_id'] as int? : null;
+      }
+      final adaylar = <int>{};
+      final kapanan = <int>{};
+      for (final it in turBasi) {
+        if (!tamamlanan.contains(it['id'] as int)) continue;
+        final lt = yerelAdisyon(it);
+        if (lt == null) continue;
+        final a = it['action'] as String? ?? '';
+        if (it['entity_type'] == 'ticket' && (a == 'close' || a == 'void')) {
+          kapanan.add(lt);
+        } else if (!(it['entity_type'] == 'ticket' && a == 'create')) {
+          adaylar.add(lt);
+        }
+      }
+      adaylar.removeAll(kapanan);
+      if (adaylar.isEmpty) return;
+      final bekleyen = <int>{};
+      for (final it in await _localDb.getPendingSyncItems()) {
+        final lt = yerelAdisyon(it);
+        if (lt != null) bekleyen.add(lt);
+      }
+      for (final lt in adaylar) {
+        if (bekleyen.contains(lt)) continue; // kuyrugu bitmemis (kapanis dahil) adisyona dokunma
+        final t = await _localDb.getLocalTicket(lt);
+        final sid = t?['server_id'] as int?;
+        if (t == null || sid == null || (t['status'] != null && t['status'] != 'open')) continue;
+        try {
+          await _dio!.post('/api/pos/tickets/$sid/indirim-tazele',
+              options: Options(receiveTimeout: const Duration(seconds: 5), sendTimeout: const Duration(seconds: 5)));
+        } catch (e) {
+          print('[Sync] indirim tazeleme basarisiz (ticket=$sid): $e');
+        }
+      }
+    } catch (e) {
+      print('[Sync] indirim tazeleme hatasi: $e');
     }
   }
 

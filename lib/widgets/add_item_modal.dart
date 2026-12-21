@@ -405,12 +405,29 @@ class _AddItemModalState extends State<AddItemModal> {
   ({List<Map<String, dynamic>> kalemler, double araToplam}) _kampanyaSepetiYerel() {
     final comboIds = _comboResult.comboProductIds.toSet();
     final kalemler = <Map<String, dynamic>>[];
+    final gruplar = <String, Map<String, dynamic>>{};
     double ara = 0;
     for (final it in _ticketItems) {
       if (it['status'] == 'cancelled') continue;
       if (IkramRules.kalemIkramMi(it)) continue;
       final pid = _safeInt(it['product_id']);
       if (pid != null && comboIds.contains(pid)) continue;
+      // Fable 6 Y-1: bolunmus kalem (ana + parcalar) TEK urundur — grup 1 adet, fiyat parcalarin toplami (sunucuyla ayni)
+      if (it['split_parent_id'] != null || it['split_parts'] != null) {
+        final kok = '${it['split_parent_id'] ?? it['id']}';
+        final tutar = _safeDouble(it['unit_price']) * _safeDouble(it['quantity'], 1);
+        final g = gruplar[kok];
+        if (g != null) {
+          g['price'] = (g['price'] as double) + tutar;
+        } else {
+          final urun = pid == null ? null : _products.where((p) => _safeInt(p['id']) == pid).firstOrNull;
+          final yeni = <String, dynamic>{'product_id': pid, 'category_id': it['category_id'] ?? urun?['category_id'], 'price': tutar, 'quantity': 1};
+          gruplar[kok] = yeni;
+          kalemler.add(yeni);
+        }
+        ara += tutar;
+        continue;
+      }
       var fiyat = _safeDouble(it['unit_price']);
       var adet = _safeDouble(it['quantity'], 1);
       if (adet != adet.roundToDouble()) {

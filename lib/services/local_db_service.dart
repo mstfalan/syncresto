@@ -1633,6 +1633,7 @@ class LocalDbService {
             'reservation_id': t['reservation_id'],
             'reservation_name': t['reservation_name'],
             'reservation_time': t['reservation_time'],
+            'reservation_end': t['reservation_end'], // bitis ani (bitissizse baslangic+1 sa) — cevrimdisi kaldirma icin
           };
         }
       }
@@ -1651,9 +1652,13 @@ class LocalDbService {
       if (d is Map) rez = Map<String, dynamic>.from(d);
     } catch (_) {}
     if (rez.isEmpty) return rows;
+    final simdi = DateTime.now();
     return rows.map((r) {
       final ek = rez['${r['id']}'];
       if (ek is! Map) return r;
+      // 21 Ara 2026: saati dolan rezervasyon cevrimdisinda da masadan kalkar (sunucu kuraliyla ayni bitis ani).
+      final bitis = ek['reservation_end'] == null ? null : DateTime.tryParse('${ek['reservation_end']}');
+      if (bitis != null && !bitis.isAfter(simdi)) return r;
       return {...r, ...Map<String, dynamic>.from(ek)};
     }).toList();
   }

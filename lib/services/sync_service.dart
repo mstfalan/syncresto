@@ -1223,7 +1223,10 @@ class SyncService {
                 });
         } on DioException catch (e) {
           final kod = e.response?.statusCode;
-          if (kod != null && kod != 400 && kod != 404 && kod != 409) {
+          // 21 Ara 2026 (Fable 7 B-Y1): YANIT zaman asimi (kod yok) da deneme hakki yer; son denemede kayit tamamlanmazsa
+          // ona bagli kapanis da olur (para kasada, adisyon sunucuda acik). /discount idempotent -> ayni son-deneme kurali.
+          final zamanAsimi = kod == null && (e.type == DioExceptionType.receiveTimeout || e.type == DioExceptionType.sendTimeout);
+          if ((kod != null && kod != 400 && kod != 404 && kod != 409) || zamanAsimi) {
             // (Fable Y-1) 403 (yetki panelde kapatilmis/garson silinmis), 5xx vb.: kapanis bu kayda bagli;
             // kayit olurse (failed) kapanis da duser -> para kasada, adisyon sunucuda acik. Son denemede
             // kayit TAMAMLANIR (indirimsiz devam), fark loglanir; ondan once normal tekrar.

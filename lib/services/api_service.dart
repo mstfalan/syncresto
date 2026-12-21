@@ -551,6 +551,21 @@ class ApiService {
     return sonuc;
   }
 
+  /// 21 Ara 2026 (Fable 7 B-O6): urunun restoran kanalinda EKSI farkli varyanti var mi (or. "Res -940" baz-sifirlama).
+  /// Flash yalniz bazi dusurdugu icin bu urunlerde flash uygulanmaz (web pos-flash.js ile ayni kural).
+  static bool eksiVaryantliMi(Map p) {
+    dynamic v = p['variants'];
+    if (v is String) { try { v = jsonDecode(v); } catch (_) { return false; } }
+    if (v is! List) return false;
+    for (final x in v) {
+      if (x is! Map) continue;
+      final m = x['restaurant_modifier'] ?? x['price_modifier'];
+      final d = m is num ? m.toDouble() : double.tryParse('${m ?? ''}');
+      if (d != null && d < 0) return true;
+    }
+    return false;
+  }
+
   List<dynamic> _flashUygula(List<dynamic> urunler, Map<int, Map<String, dynamic>> flash) {
     if (flash.isEmpty) return urunler;
     return urunler.map((p) {
@@ -559,6 +574,7 @@ class ApiService {
       if (f == null) return p;
       final tarti = p['is_weighable'] == true || p['is_weighable'] == 1;
       if (tarti) return p;
+      if (eksiVaryantliMi(p)) return p; // Fable 7 B-O6: flash baz - eksi varyant farki eksi/0 fiyat uretmesin
       final m = Map<String, dynamic>.from(p);
       final rp = double.tryParse('${p['restaurant_price']}');
       m['flash_original_price'] = (rp != null && rp != 0) ? rp : double.tryParse('${p['price']}');

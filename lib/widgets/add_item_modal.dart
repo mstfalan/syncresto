@@ -414,7 +414,8 @@ class _AddItemModalState extends State<AddItemModal> {
       if (pid != null && comboIds.contains(pid)) continue;
       // Fable 6 Y-1: bolunmus kalem (ana + parcalar) TEK urundur — grup 1 adet, fiyat parcalarin toplami (sunucuyla ayni)
       if (it['split_parent_id'] != null || it['split_parts'] != null) {
-        final kok = '${it['split_parent_id'] ?? it['id']}';
+        // Fable 7 B-O3: aynadan gelen parcalarin split_parent_id'si SUNUCU kimligi; ana satirin id'si yerel -> server_id once.
+        final kok = '${it['split_parent_id'] ?? it['server_id'] ?? it['id']}';
         final tutar = _safeDouble(it['unit_price']) * _safeDouble(it['quantity'], 1);
         final g = gruplar[kok];
         if (g != null) {
@@ -5683,11 +5684,13 @@ class _AddItemModalState extends State<AddItemModal> {
                                     kuponHata = null;
                                   });
                                   final r = await widget.apiService.adisyonKampanyalari(ticketId: widget.ticketId, waiterId: widget.waiterId, kod: kod);
+                                  if (!ctx.mounted) return; // Fable 7 B-O7: pencere bu sirada kapandiysa setState yok
                                   setDialogState(() {
                                     kuponSorgu = false;
                                     if (r['success'] == true && r['kampanyalar'] is List) {
                                       kampListe = (r['kampanyalar'] as List).whereType<Map>().map((e) => Map<String, dynamic>.from(e)).toList();
                                       final kupon = kampListe.where((k) => k['kupon'] == true).firstOrNull;
+                                      if (kupon != null) kupon['kod'] = kod; // Fable 7 D-B4: cip yeniden secilince kod dusmesin
                                       if (kupon != null && kupon['uygun'] == true) {
                                         seciliKampanya = {...kupon, 'kod': kod};
                                         secili = null;

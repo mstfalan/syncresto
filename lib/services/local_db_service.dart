@@ -2692,6 +2692,7 @@ class LocalDbService {
     final db = await database;
     final ticket = await getLocalTicket(localTicketId);
     if (ticket == null) return;
+    await _eskiBekleyenIndirimleriSil(localTicketId); // Fable 7 B-O4: adisyonda tek bekleyen indirim kaydi
     final dependsOn = await _lastPendingItemSyncId(localTicketId) ?? _resolveDependsOn(ticket);
     final sub = (ticket['subtotal'] as num?)?.toDouble() ?? 0;
     await db.update(
@@ -2733,6 +2734,7 @@ class LocalDbService {
     final db = await database;
     final ticket = await getLocalTicket(localTicketId);
     if (ticket == null) return;
+    await _eskiBekleyenIndirimleriSil(localTicketId); // Fable 7 B-O4: adisyonda tek bekleyen indirim kaydi
     final dependsOn = await _lastPendingItemSyncId(localTicketId) ?? _resolveDependsOn(ticket);
     final sub = (ticket['subtotal'] as num?)?.toDouble() ?? 0;
     await db.update(
@@ -2755,6 +2757,28 @@ class LocalDbService {
       description: 'Masa ${ticket['table_number'] ?? ''}: Kampanya indirimi (çevrimdışı)',
       dependsOnSyncId: dependsOn,
     );
+  }
+
+  /// 21 Ara 2026 (Fable 7 B-O4): yeni cevrimdisi indirim yazilmadan once adisyonun hala BEKLEYEN eski 'discount' kayitlari
+  /// silinir (tek indirim yuvasi: son secim gecerli). Eski kayda bagli (depends_on) kayitlar onun bagimliligina devredilir.
+  /// in_progress (o an gonderiliyor) kayda dokunulmaz.
+  Future<void> _eskiBekleyenIndirimleriSil(int localTicketId) async {
+    final db = await database;
+    final r = await db.rawQuery('''
+      SELECT id, depends_on_sync_id FROM sync_queue
+       WHERE action = 'discount' AND status = 'pending'
+         AND (payload LIKE ? OR payload LIKE ?)
+    ''', ['%"local_ticket_id":$localTicketId,%', '%"local_ticket_id":$localTicketId}%']);
+    for (final row in r) {
+      final id = row['id'];
+      await db.transaction((txn) async {
+        final n = await txn.delete('sync_queue', where: "id = ? AND status = 'pending'", whereArgs: [id]);
+        if (n > 0) {
+          await txn.update('sync_queue', {'depends_on_sync_id': row['depends_on_sync_id']},
+              where: 'depends_on_sync_id = ?', whereArgs: [id]);
+        }
+      });
+    }
   }
 
   /// 21 Ara 2026: adisyonun kuyrukta BEKLEYEN (pending) kurum indirimi kaydi; yoksa null.

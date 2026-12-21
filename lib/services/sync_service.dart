@@ -1145,6 +1145,86 @@ class SyncService {
         _logService.logSyncError('Ticket close sync basarisiz', operation: 'ticket_close');
         return false;
 
+      case 'discount':
+        // 21 Ara 2026 CEVRIMDISI KURUM INDIRIMI: kasada uygulanan kurum indirimini sunucuya iletir. Oran/tutar
+        // SUNUCUDA anlasmadan yeniden hesaplanir (otorite sunucu). Kalemlerden SONRA, kapanistan ONCE gider (bagimlilik).
+        final indServerId = await _resolveServerTicketId(localId, syncId);
+        if (indServerId == null) {
+          if (await _failIfParentDead(syncId, 'discount')) return false;
+          print('[Sync] Discount: Server ID resolve edilemedi, bekleniyor...');
+          return false;
+        }
+        Response? indResponse;
+        try {
+          indResponse = await _dio!.post('/api/pos/tickets/$indServerId/discount', data: {
+            'agreement_id': payload['agreement_id'],
+            'waiter_id': payload['waiter_id'],
+            if (payload['customer_phone'] != null) 'customer_phone': payload['customer_phone'],
+          });
+        } on DioException catch (e) {
+          final kod = e.response?.statusCode;
+          if (kod != null && kod != 400 && kod != 404 && kod != 409) {
+            // (Fable Y-1) 403 (yetki panelde kapatilmis/garson silinmis), 5xx vb.: kapanis bu kayda bagli;
+            // kayit olurse (failed) kapanis da duser -> para kasada, adisyon sunucuda acik. Son denemede
+            // kayit TAMAMLANIR (indirimsiz devam), fark loglanir; ondan once normal tekrar.
+            final db = await _localDb.database;
+            final r = await db.query('sync_queue', columns: ['retry_count', 'max_retries'], where: 'id = ?', whereArgs: [syncId], limit: 1);
+            final deneme = r.isNotEmpty ? (r.first['retry_count'] as int? ?? 0) : 0;
+            final azami = r.isNotEmpty ? (r.first['max_retries'] as int? ?? 3) : 3;
+            if ((kod >= 400 && kod < 500) || deneme + 1 >= azami) {
+              await _localDb.markSyncComplete(syncId);
+              _logService.logSyncError('Kurum indirimi iletilemedi ($kod), adisyon indirimsiz kapanacak: ${payload['tutar']} TL tahsilat farki', operation: 'ticket_discount');
+              return true;
+            }
+            rethrow;
+          }
+          if (kod == 404 || kod == 409) {
+            // adisyon sunucuda yok / zaten kapali: tekrar denemek basaramaz (close/void 404 gerekcesi)
+            await _localDb.markSyncComplete(syncId);
+            _logService.logSyncError('Kurum indirimi iletilemedi (adisyon yok/kapali, $kod)', operation: 'ticket_discount');
+            return true;
+          }
+          if (kod == 400) {
+            // Kurum artik gecersiz (pasif/sure doldu/en az tutar). Musteriden INDIRIMLI tahsil edildi -> ciro
+            // tahsilatla tutsun diye ayni tutar SABIT indirim olarak yazilir; kurum raporuna girmez (loglanir).
+            final tutar = (payload['tutar'] as num?)?.toDouble() ?? 0;
+            _logService.logSyncError('Kurum indirimi reddedildi, sabit tutar yazildi: $tutar TL', operation: 'ticket_discount');
+            try {
+              indResponse = await _dio!.post('/api/pos/tickets/$indServerId/discount', data: {
+                'discount_type': 'amount',
+                'discount_value': tutar,
+                'waiter_id': payload['waiter_id'],
+              });
+            } on DioException catch (e2) {
+              final k2 = e2.response?.statusCode;
+              if (k2 != null && k2 >= 400 && k2 < 500) {
+                // kalici ret (tutar > taban, yetki yok): kayit kapanir, kapanis kilitlenmez; fark loglanir.
+                await _localDb.markSyncComplete(syncId);
+                _logService.logSyncError('Kurum indirimi sabit tutar olarak da yazilamadi ($k2): $tutar TL — kasa tahsilati ile sunucu cirosu farkli olabilir', operation: 'ticket_discount');
+                return true;
+              }
+              rethrow;
+            }
+          } else {
+            rethrow; // 500/timeout -> retry akisi
+          }
+        }
+        if (indResponse.statusCode == 200) {
+          // Sunucu tutari kendisi hesaplar; kasada tahsil edilenden farkliysa iz birak (otorite sunucu).
+          try {
+            final sunucu = double.tryParse('${indResponse.data?['discount_amount'] ?? indResponse.data?['discount'] ?? ''}');
+            final kasa = (payload['tutar'] as num?)?.toDouble();
+            if (sunucu != null && kasa != null && (sunucu - kasa).abs() > 0.01) {
+              _logService.logSyncError('Kurum indirimi farki: kasa $kasa TL, sunucu $sunucu TL', operation: 'ticket_discount');
+            }
+          } catch (_) {}
+          await _localDb.markSyncComplete(syncId);
+          _logService.logSync('Kurum indirimi sync basarili', operation: 'ticket_discount', count: 1);
+          return true;
+        }
+        _logService.logSyncError('Kurum indirimi sync basarisiz', operation: 'ticket_discount');
+        return false;
+
       case 'void':
         final voidServerId = await _resolveServerTicketId(localId, syncId);
         if (voidServerId == null) {

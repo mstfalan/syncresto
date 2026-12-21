@@ -1946,17 +1946,162 @@ class ApiService {
     }
   }
 
+  // 21 Ara 2026 ANLASMALI IS YERLERI: indirim penceresindeki kurum listesi. Kod ve personel listesi sunucuda kalir;
+  // burada yalniz ad, oran ve neyin istenecegi (telefon / kod) gelir. Cevrimdisinda son basarili liste gosterilir
+  // (indirimi uygulamak zaten sunucu ister).
+  static List<Map<String, dynamic>> _anlasmaOnbellek = const [];
+  List<Map<String, dynamic>> get anlasmaOnbellegi => _anlasmaOnbellek;
+
+  /// 21 Ara 2026 CEVRIMDISI: kurum listesi SQLite'ta (cached_settings '_pos_anlasmalar') kalici tutulur;
+  /// kasa yeniden acilip cevrimdisi kalsa da liste gelir. Bellek bossa diskten yuklenir.
+  Future<List<Map<String, dynamic>>> anlasmalarOnbellekten() async {
+    if (_anlasmaOnbellek.isNotEmpty) return _anlasmaOnbellek;
+    try {
+      final d = await _localDb.getCachedSettingJson('_pos_anlasmalar');
+      if (d is List) _anlasmaOnbellek = d.whereType<Map>().map((e) => Map<String, dynamic>.from(e)).toList();
+    } catch (_) {}
+    return _anlasmaOnbellek;
+  }
+
+  Future<List<Map<String, dynamic>>> getAgreements() async {
+    if (!_connectivity.isOnline) return anlasmalarOnbellekten();
+    try {
+      final response = await _dio.get('/api/pos/agreements',
+          options: Options(receiveTimeout: const Duration(seconds: 4), sendTimeout: const Duration(seconds: 4)));
+      final data = response.data;
+      final liste = (data is Map && data['agreements'] is List)
+          ? (data['agreements'] as List).whereType<Map>().map((e) => Map<String, dynamic>.from(e)).toList()
+          : <Map<String, dynamic>>[];
+      _anlasmaOnbellek = liste;
+      try { await _localDb.cacheSettings({'_pos_anlasmalar': liste}); } catch (_) {}
+      return liste;
+    } catch (e) {
+      print('[API] getAgreements error: $e');
+      return anlasmalarOnbellekten();
+    }
+  }
+
+  Future<Map<String, dynamic>> _kurumIndirimiCevrimdisi(
+      int ticketId, int agreementId, int waiterId, String? telefon, double tutar, double? yuzde) async {
+    Map<String, dynamic>? yerel = await _localDb.getLocalTicket(ticketId);
+    yerel ??= await _localDb.getLocalTicketByServerId(ticketId);
+    if (yerel == null || yerel['local_id'] == null) {
+      return {'success': false, 'error': 'Adisyon bu kasada kayıtlı değil; internet gelince tekrar deneyin'};
+    }
+    if (yerel['status'] != null && yerel['status'] != 'open') {
+      return {'success': false, 'error': 'Kapalı adisyona indirim uygulanamaz'};
+    }
+    await _localDb.kurumIndirimiYerelUygula(
+      localTicketId: yerel['local_id'] as int,
+      agreementId: agreementId,
+      waiterId: waiterId,
+      telefon: telefon,
+      tutar: tutar,
+      yuzde: yuzde,
+    );
+    _logService.logAction('Kurum indirimi (cevrimdisi) kuyruga verildi', details: {
+      'local_ticket_id': yerel['local_id'], 'agreement_id': agreementId, 'tutar': tutar,
+    });
+    return {'success': true, 'cevrimdisi': true, 'discount_amount': tutar};
+  }
+
+  /// 21 Ara 2026 (Fable O-2): cevrimdisi kurum indirimi uygulandiktan SONRA kalem/ikram degistiyse kasa tutari
+  /// bayat kalir; sunucu tekrar oynatirken guncel kalemlerden hesaplar -> ciro tahsilattan ayrisir. Kapanistan
+  /// hemen once cagrilir: bekleyen kaydi siler, guncel kalemlerle hesaplanan tutarla yeniden kuyruga verir
+  /// (yeni kayit en son kalem kaydina bagli -> sunucu da ayni kalem kumesini gorur). [hesapla] null donerse
+  /// (en az tutarin altinda) indirim kaldirilir. Donus: degisiklik yapildiysa true.
+  Future<bool> cevrimdisiKurumIndiriminiTazele(int ticketId,
+      ({double tutar, double? yuzde})? Function(Map<String, dynamic> anlasma) hesapla) async {
+    if (_connectivity.isOnline) return false;
+    Map<String, dynamic>? yerel = await _localDb.getLocalTicket(ticketId);
+    yerel ??= await _localDb.getLocalTicketByServerId(ticketId);
+    final localId = yerel?['local_id'] as int?;
+    if (localId == null) return false;
+    final bekleyen = await _localDb.bekleyenKurumIndirimi(localId);
+    if (bekleyen == null) return false;
+    final yuk = bekleyen['payload'] as Map<String, dynamic>;
+    final agrId = (yuk['agreement_id'] as num?)?.toInt();
+    final liste = await anlasmalarOnbellekten();
+    final a = liste.firstWhere((k) => (k['id'] as num?)?.toInt() == agrId, orElse: () => <String, dynamic>{});
+    if (a.isEmpty) return false; // anlasma onbellekte yok -> dokunma (sunucu karar verir)
+    final h = hesapla(a);
+    if (!await _localDb.kurumIndirimiKaydiniSil(bekleyen['sync_id'] as int)) return false;
+    if (h == null) {
+      await _localDb.yerelIndirimiKaldir(localId);
+      _logService.logAction('Cevrimdisi kurum indirimi kaldirildi (en az tutar alti)', details: {'local_ticket_id': localId, 'agreement_id': agrId});
+      return true;
+    }
+    await _localDb.kurumIndirimiYerelUygula(
+      localTicketId: localId,
+      agreementId: agrId!,
+      waiterId: (yuk['waiter_id'] as num?)?.toInt() ?? 0,
+      telefon: yuk['customer_phone'] as String?,
+      tutar: h.tutar,
+      yuzde: h.yuzde,
+    );
+    return true;
+  }
+
+  // 21 Ara 2026 REZERVASYON (kasa): olustur / masadan kaldir. Yetki sunucuda (permissions.reservation).
+  // Hata govdesi {'success': false, 'error': ...} olarak doner (ekranda gosterilir).
+  Future<Map<String, dynamic>> createReservation({
+    required int tableId,
+    required int waiterId,
+    required String ad,
+    required String baslangic,
+    required String bitis,
+  }) async {
+    try {
+      final r = await _dio.post('/api/pos/tables/$tableId/reservation',
+          data: {'waiter_id': waiterId, 'ad': ad, 'baslangic': baslangic, 'bitis': bitis});
+      return Map<String, dynamic>.from(r.data);
+    } catch (e) {
+      return _rezervasyonHatasi(e);
+    }
+  }
+
+  Future<Map<String, dynamic>> removeReservation({required int reservationId, required int waiterId}) async {
+    try {
+      final r = await _dio.post('/api/pos/reservations/$reservationId/remove', data: {'waiter_id': waiterId});
+      return Map<String, dynamic>.from(r.data);
+    } catch (e) {
+      return _rezervasyonHatasi(e);
+    }
+  }
+
+  Map<String, dynamic> _rezervasyonHatasi(Object e) {
+    print('[API] rezervasyon error: $e');
+    if (e is DioException) {
+      final govde = e.response?.data;
+      if (govde is Map && govde['error'] != null) return {'success': false, 'error': govde['error'].toString()};
+    }
+    return {'success': false, 'error': 'Bağlantı hatası, tekrar deneyin'};
+  }
+
   Future<Map<String, dynamic>> applyDiscount({
     required int ticketId,
     required String discountType,
     required double discountValue,
     required int waiterId,
+    int? agreementId, // 21 Ara 2026: kurum secildiyse oran/tutar SUNUCUDA anlasmadan okunur
+    String? customerPhone,
+    String? agreementCode,
+    double? cevrimdisiTutar, // 21 Ara 2026: cevrimdisi kurum indirimi — kasanin hesapladigi tutar (yerel adisyon + fis)
+    double? cevrimdisiYuzde, // yuzde kurum indiriminde oran (yerel discount_percent aynasi)
   }) async {
+    // 21 Ara 2026 CEVRIMDISI KURUM INDIRIMI: yalniz dogrulamasiz (kasada secilen) kurum. Yerel adisyona yazilir +
+    // kuyruga 'discount' birakilir; baglanti gelince sunucu ORANI KENDISI yeniden hesaplar (otorite sunucu).
+    if (!_connectivity.isOnline && agreementId != null && cevrimdisiTutar != null) {
+      return _kurumIndirimiCevrimdisi(ticketId, agreementId, waiterId, customerPhone, cevrimdisiTutar, cevrimdisiYuzde);
+    }
     try {
       final response = await _dio.post('/api/pos/tickets/$ticketId/discount', data: {
         'discount_type': discountType,
         'discount_value': discountValue,
         'waiter_id': waiterId,
+        if (agreementId != null) 'agreement_id': agreementId,
+        if (customerPhone != null && customerPhone.trim().isNotEmpty) 'customer_phone': customerPhone.trim(),
+        if (agreementCode != null && agreementCode.trim().isNotEmpty) 'agreement_code': agreementCode.trim(),
       });
       return Map<String, dynamic>.from(response.data);
     } catch (e) {

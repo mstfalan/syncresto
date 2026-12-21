@@ -28,6 +28,7 @@ import '../services/urun_arama.dart';
 import '../services/local_db_service.dart';
 import '../services/kisisel_dizilim.dart'; // 13 Ara 2026: bu bilgisayara ozel kategori/urun/dugme sirasi
 import 'tarti_penceresi.dart';
+import 'rezervasyon_dialog.dart'; // 21 Ara 2026: masadaki rezervasyon rozeti / olustur / kaldir
 
 part 'add_item_modal_tarti.dart';
 part 'add_item_modal_bildirim.dart'; // 13 Ara 2026: bildirim cubugu yalniz urun listesi alaninda
@@ -261,6 +262,143 @@ class _AddItemModalState extends State<AddItemModal> {
   /// 13 Ara 2026: "Ekran Düzenle" (edit_layout) yetkisi. Dizilim yalniz bu bilgisayarda tutuldugu icin
   /// cevrimdisinda da onbellekteki garson yetkisine bakilir (_hasPermission cevrimdisi listesine takilmaz).
   /// Yetki verisi yoksa / anahtar yoksa KAPALI (varsayilan kapali, panelden acilir).
+  // 21 Ara 2026 REZERVASYON: masaya girildiginde rozet + (yetkiliyse) kaldir / olustur.
+  // Ilk deger masa listesinden (widget.table); kasada degisince yerelde guncellenir.
+  bool _indirimAciliyor = false; // 21 Ara 2026: indirim penceresi acilirken tekrar basma kilidi
+  late int? _rezId = rezervasyonId(widget.table);
+  late String? _rezEtiket = rezervasyonEtiketi(widget.table);
+  bool _rezIslemde = false;
+
+  Future<void> _rezervasyonKaldir() async {
+    final id = _rezId;
+    if (id == null || _rezIslemde) return;
+    setState(() => _rezIslemde = true);
+    final ok = await rezervasyonKaldirDialog(context,
+        api: widget.apiService, reservationId: id, waiterId: widget.waiterId, etiket: _rezEtiket ?? '');
+    if (!mounted) return;
+    setState(() {
+      _rezIslemde = false;
+      if (ok) {
+        _rezId = null;
+        _rezEtiket = null;
+      }
+    });
+  }
+
+  Future<void> _rezervasyonOlustur() async {
+    if (_rezIslemde) return;
+    setState(() => _rezIslemde = true);
+    final masaAdi = (widget.table?['table_number'] ?? 'Masa ${widget.tableId}').toString();
+    final yeni = await rezervasyonOlusturDialog(context,
+        api: widget.apiService, tableId: widget.tableId, waiterId: widget.waiterId, masaAdi: masaAdi);
+    if (!mounted) return;
+    setState(() {
+      _rezIslemde = false;
+      if (yeni != null) {
+        _rezEtiket = yeni.etiket;
+        _rezId = yeni.id; // sunucunun dondurdugu kimlik -> ayni ekrandan kaldirilabilir
+      }
+    });
+  }
+
+  Widget _rezervasyonBasligi() {
+    final yetkili = rezervasyonYetkisi(widget.apiService, widget.waiter);
+    if (_rezEtiket == null) {
+      if (!yetkili || widget.quickSale) return const SizedBox.shrink();
+      return Padding(
+        padding: const EdgeInsets.only(left: _St.b12),
+        child: Material(
+          color: Colors.white.withOpacity(0.2),
+          borderRadius: BorderRadius.circular(12),
+          child: InkWell(
+            onTap: _rezIslemde ? null : _rezervasyonOlustur,
+            borderRadius: BorderRadius.circular(12),
+            child: Container(
+              height: _kBaslikKontrolYuk,
+              padding: const EdgeInsets.symmetric(horizontal: _St.b12),
+              alignment: Alignment.center,
+              child: const Row(mainAxisSize: MainAxisSize.min, children: [
+                Icon(Icons.event_available, color: Colors.white, size: 20),
+                SizedBox(width: 6),
+                Text('Rezervasyon', style: TextStyle(color: Colors.white, fontSize: _St.yaziXs, fontWeight: FontWeight.w700)),
+              ]),
+            ),
+          ),
+        ),
+      );
+    }
+    final kaldirilabilir = yetkili && _rezId != null && _rezId! > 0;
+    // Dar ekranda baslik tasmasin: rozet esnek, ad kisalir.
+    return Flexible(child: Padding(
+      padding: const EdgeInsets.only(left: _St.b12),
+      child: Container(
+        height: _kBaslikKontrolYuk,
+        padding: EdgeInsets.only(left: _St.b12, right: kaldirilabilir ? _St.b4 : _St.b12),
+        decoration: BoxDecoration(
+          color: kRezervasyonRenk,
+          borderRadius: BorderRadius.circular(12),
+          border: Border.all(color: Colors.white.withOpacity(0.7), width: 1.5),
+        ),
+        child: Row(mainAxisSize: MainAxisSize.min, children: [
+          Flexible(
+            child: Text(_rezEtiket!, maxLines: 1, overflow: TextOverflow.ellipsis,
+                style: const TextStyle(color: Colors.white, fontSize: _St.yaziXs, fontWeight: FontWeight.w800)),
+          ),
+          if (kaldirilabilir) ...[
+            const SizedBox(width: 8),
+            TextButton(
+              onPressed: _rezIslemde ? null : _rezervasyonKaldir,
+              style: TextButton.styleFrom(
+                backgroundColor: Colors.white,
+                foregroundColor: const Color(0xFFDC2626),
+                padding: const EdgeInsets.symmetric(horizontal: 10),
+                minimumSize: const Size(0, 34),
+                shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(9)),
+              ),
+              child: const Text('Rezervasyonu kaldır', style: TextStyle(fontWeight: FontWeight.w800, fontSize: 13)),
+            ),
+          ],
+        ]),
+      ),
+        ));
+  }
+
+  /// 21 Ara 2026 CEVRIMDISI KURUM INDIRIMI: cevrimicinde eskisi gibi; cevrimdisinda garsonun KAYITLI yetkisi
+  /// (permissions Map, apply_discount == true) varsa acik — pencerede yalniz kasada secilen kurumlar uygulanir.
+  bool get _indirimDugmesiAcik {
+    if (_hasPermission('apply_discount')) return true;
+    if (widget.apiService.isOnline) return false;
+    final raw = widget.waiter?['permissions'];
+    return raw is Map && raw['apply_discount'] == true;
+  }
+
+  /// Cevrimdisi kurum indirimi tutari — sunucu discount() ile AYNI kural: taban = ara toplam - ikram/zayi -
+  /// combo kalemleri; yuzde ise oran x taban, tavan (max_discount), en az adisyon (min_order_amount); taban asilmaz.
+  /// null = uygulanamaz (en az tutar altinda).
+  ({double tutar, double? yuzde})? _kurumIndirimiYerel(Map<String, dynamic> a) {
+    final comboIds = _comboResult.comboProductIds.toSet();
+    double comboTutar = 0;
+    for (final it in _ticketItems) {
+      if (it['status'] == 'cancelled') continue;
+      if (it['is_ikram'] == true || it['is_ikram'] == 1) continue;
+      final pid = _safeInt(it['product_id']);
+      if (pid != null && comboIds.contains(pid)) {
+        comboTutar += _safeDouble(it['unit_price']) * _safeDouble(it['quantity'], 1);
+      }
+    }
+    final taban = (_ticketSubtotal - _ikramTotal - comboTutar).clamp(0, double.infinity).toDouble();
+    final min = _safeDouble(a['min_order_amount']);
+    if (min > 0 && taban + 0.005 < min) return null;
+    final v = _safeDouble(a['discount_value']);
+    final yuzdeMi = a['discount_type'] != 'amount';
+    double d = yuzdeMi ? taban * v / 100 : v;
+    final max = a['max_discount'] == null ? 0.0 : _safeDouble(a['max_discount']);
+    if (max > 0 && d > max) d = max;
+    if (d > taban) d = taban;
+    d = (d * 100).roundToDouble() / 100;
+    return (tutar: d, yuzde: yuzdeMi ? v : null);
+  }
+
   bool get _duzenleYetkisi {
     final raw = widget.waiter?['permissions'];
     return raw is Map && raw['edit_layout'] == true;
@@ -3850,6 +3988,11 @@ class _AddItemModalState extends State<AddItemModal> {
   Future<void> _closeTicket(String paymentMethod, {String? methodLabel}) async {
     await _okutmaKuyrugunuBekle(); // 1.7.13: okutulan urunler yazilmadan baslamasin (kuyruk bossa aninda gecer)
     if (!mounted) return;
+    // 21 Ara 2026: cevrimdisi kurum indirimi guncel kalemlerle yeniden hesaplanir (kasa = sunucu).
+    try {
+      if (await widget.apiService.cevrimdisiKurumIndiriminiTazele(widget.ticketId, _kurumIndirimiYerel)) await _loadTicketItems();
+    } catch (_) {}
+    if (!mounted) return;
     // Ödenmemiş ürünleri bul
     await _loadTicketItems();
     if (!mounted || _sahiplikKapaniyor) return; // 1.7.13: adisyon baska kasaya alindi -> bu kasadan KAPATILMAZ
@@ -3977,6 +4120,11 @@ class _AddItemModalState extends State<AddItemModal> {
   /// Yazdır + kapat
   Future<void> _printAndCloseTicket(String paymentMethod) async {
     await _okutmaKuyrugunuBekle(); // 1.7.13: okutulan urunler yazilmadan baslamasin (kuyruk bossa aninda gecer)
+    if (!mounted) return;
+    // 21 Ara 2026: cevrimdisi kurum indirimi guncel kalemlerle yeniden hesaplanir (kasa = sunucu).
+    try {
+      if (await widget.apiService.cevrimdisiKurumIndiriminiTazele(widget.ticketId, _kurumIndirimiYerel)) await _loadTicketItems();
+    } catch (_) {}
     if (!mounted) return;
     if (widget.quickSale) { // 1.7.13: hizli satis adisyonu baska kasaya alindiysa bu kasadan islem YOK (normal masada akis ayni)
       await _loadTicketItems();
@@ -4262,6 +4410,11 @@ class _AddItemModalState extends State<AddItemModal> {
   /// Parçalı ödeme popup
   Future<void> _openPartialPayment() async {
     await _okutmaKuyrugunuBekle(); // 1.7.13: okutulan urunler yazilmadan baslamasin (kuyruk bossa aninda gecer)
+    if (!mounted) return;
+    // 21 Ara 2026: cevrimdisi kurum indirimi guncel kalemlerle yeniden hesaplanir (kasa = sunucu).
+    try {
+      if (await widget.apiService.cevrimdisiKurumIndiriminiTazele(widget.ticketId, _kurumIndirimiYerel)) await _loadTicketItems();
+    } catch (_) {}
     if (!mounted) return;
     // Ticket items'ı yenile
     await _loadTicketItems();
@@ -5303,20 +5456,152 @@ class _AddItemModalState extends State<AddItemModal> {
       await _loadTicketItems();
       if (!mounted || _sahiplikKapaniyor) return;
     }
-    double? discount;
-    String type = 'percentage';
+    // 21 Ara 2026 ANLASMALI IS YERLERI: kasada gecerli kurumlar pencerede dinamik listelenir.
+    // Denetim O5: cevrimdisinda baglanti zaman asimi (15 sn) dugmeyi dondurmasin -> en fazla 3 sn, sonra onbellek;
+    // bekleme sirasinda tekrar basilirsa ikinci pencere acilmaz.
+    if (_indirimAciliyor) return;
+    _indirimAciliyor = true;
+    List<Map<String, dynamic>> kurumlar;
+    try {
+      kurumlar = widget.apiService.isOnline
+          ? await widget.apiService.getAgreements().timeout(const Duration(seconds: 3), onTimeout: () => widget.apiService.anlasmaOnbellegi)
+          : await widget.apiService.anlasmalarOnbellekten();
+    } finally {
+      _indirimAciliyor = false;
+    }
+    if (!mounted) return;
+    // 21 Ara 2026 CEVRIMDISI: kurum kodu/personel listesi kasaya hic gelmez (guvenlik) -> cevrimdisinda yalniz
+    // dogrulamasiz (kasada secilen) kurumlar uygulanabilir; elle indirim eskisi gibi yalniz cevrimici.
+    final cevrimdisi = !widget.apiService.isOnline;
+    if (cevrimdisi) {
+      kurumlar = kurumlar.where((a) => a['verification'] == 'none').toList();
+      if (kurumlar.isEmpty) {
+        _showError('Çevrimdışında yalnız kasada seçilen kurum indirimleri uygulanabilir; tanımlı kurum yok ya da internet gerekli');
+        return;
+      }
+    }
 
     final result = await _posDialog<Map<String, dynamic>>(
       context: context,
       builder: (ctx) {
         final controller = TextEditingController();
+        final telCtrl = TextEditingController();
+        final kodCtrl = TextEditingController();
         String localType = 'percentage';
+        Map<String, dynamic>? secili;
+        String? kurumHata;
+        String oranMetni(Map<String, dynamic> a) {
+          final v = (a['discount_value'] as num?)?.toDouble() ?? 0;
+          final s = v == v.roundToDouble() ? v.toStringAsFixed(0) : v.toStringAsFixed(2);
+          return a['discount_type'] == 'amount' ? '₺$s' : '%$s';
+        }
         return StatefulBuilder(
-          builder: (ctx, setDialogState) => AlertDialog(
+          builder: (ctx, setDialogState) {
+            final telIste = secili != null && (secili!['phone_required'] == true || secili!['phone_or_code'] == true || secili!['verification'] == 'none');
+            final kodIste = secili != null && (secili!['code_required'] == true || secili!['phone_or_code'] == true);
+            final telZorunlu = secili != null && secili!['phone_required'] == true;
+            return AlertDialog(
             title: const Text('İndirim Uygula', style: TextStyle(fontSize: _St.yaziL)),
-            content: Column(
+            content: SizedBox(
+              width: 460,
+              child: SingleChildScrollView(
+              child: Column(
               mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
+                if (kurumlar.isNotEmpty) ...[
+                  const Text('Anlaşmalı Kurumlar', style: TextStyle(fontSize: _St.yaziS, fontWeight: FontWeight.bold, color: Color(0xFF5B21B6))),
+                  const SizedBox(height: 8),
+                  Wrap(
+                    spacing: 8,
+                    runSpacing: 8,
+                    children: kurumlar.map((a) {
+                      final secik = secili != null && secili!['id'] == a['id'];
+                      return Material(
+                        color: secik ? const Color(0xFF7C3AED) : const Color(0xFFF5F3FF),
+                        borderRadius: BorderRadius.circular(_St.yaricap),
+                        child: InkWell(
+                          borderRadius: BorderRadius.circular(_St.yaricap),
+                          onTap: () => setDialogState(() {
+                            secili = secik ? null : a;
+                            kurumHata = null;
+                          }),
+                          child: Container(
+                            constraints: const BoxConstraints(minHeight: 52),
+                            padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+                            decoration: BoxDecoration(
+                              borderRadius: BorderRadius.circular(_St.yaricap),
+                              border: Border.all(color: secik ? const Color(0xFF7C3AED) : const Color(0xFFDDD6FE)),
+                            ),
+                            child: Row(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                Icon(Icons.apartment_rounded, size: 18, color: secik ? Colors.white : const Color(0xFF7C3AED)),
+                                const SizedBox(width: 8),
+                                ConstrainedBox(
+                                  constraints: const BoxConstraints(maxWidth: 220),
+                                  child: Text('${a['name'] ?? ''}', overflow: TextOverflow.ellipsis,
+                                      style: TextStyle(fontSize: _St.yaziS, fontWeight: FontWeight.w600, color: secik ? Colors.white : const Color(0xFF1F2937))),
+                                ),
+                                const SizedBox(width: 8),
+                                Text(oranMetni(a), style: TextStyle(fontSize: _St.yaziM, fontWeight: FontWeight.w800, color: secik ? Colors.white : const Color(0xFF6D28D9))),
+                              ],
+                            ),
+                          ),
+                        ),
+                      );
+                    }).toList(),
+                  ),
+                  const SizedBox(height: 16),
+                ],
+                if (secili != null) ...[
+                  Container(
+                    padding: const EdgeInsets.all(12),
+                    decoration: BoxDecoration(color: const Color(0xFFF5F3FF), borderRadius: BorderRadius.circular(_St.yaricap)),
+                    child: Text(
+                      '${secili!['name']} çalışanlarına ${oranMetni(secili!)} indirim'
+                      '${((secili!['max_discount'] as num?) ?? 0) > 0 ? ' (en fazla ₺${(secili!['max_discount'] as num).toStringAsFixed(0)})' : ''}'
+                      '${((secili!['min_order_amount'] as num?) ?? 0) > 0 ? ' · en az ₺${(secili!['min_order_amount'] as num).toStringAsFixed(0)} adisyon' : ''}',
+                      style: const TextStyle(fontSize: _St.yaziS, color: Color(0xFF4C1D95), fontWeight: FontWeight.w600),
+                    ),
+                  ),
+                  if (telIste) ...[
+                    const SizedBox(height: 12),
+                    TextField(
+                      controller: telCtrl,
+                      keyboardType: TextInputType.phone,
+                      style: const TextStyle(fontSize: _St.yaziM),
+                      decoration: InputDecoration(
+                        labelText: telZorunlu ? 'Personel cep telefonu' : 'Personel cep telefonu (isteğe bağlı)',
+                        hintText: '05xx xxx xx xx',
+                        border: OutlineInputBorder(borderRadius: BorderRadius.circular(_St.yaricap)),
+                      ),
+                    ),
+                  ],
+                  if (kodIste) ...[
+                    const SizedBox(height: 12),
+                    TextField(
+                      controller: kodCtrl,
+                      textCapitalization: TextCapitalization.characters,
+                      style: const TextStyle(fontSize: _St.yaziM),
+                      decoration: InputDecoration(
+                        labelText: secili!['phone_or_code'] == true ? 'Kurum kodu (telefon listede değilse)' : 'Kurum kodu',
+                        border: OutlineInputBorder(borderRadius: BorderRadius.circular(_St.yaricap)),
+                      ),
+                    ),
+                  ],
+                  if (kurumHata != null) ...[
+                    const SizedBox(height: 8),
+                    Text(kurumHata!, style: const TextStyle(color: Color(0xFFDC2626), fontSize: _St.yaziS)),
+                  ],
+                ] else if (cevrimdisi) ...[
+                  Container(
+                    padding: const EdgeInsets.all(12),
+                    decoration: BoxDecoration(color: const Color(0xFFFFF7ED), borderRadius: BorderRadius.circular(_St.yaricap), border: Border.all(color: const Color(0xFFFED7AA))),
+                    child: const Text('Çevrimdışı: yalnız yukarıdaki kurum indirimleri uygulanabilir. Elle indirim ve kod / telefon isteyen kurumlar için internet gerekir.',
+                        style: TextStyle(fontSize: _St.yaziS, color: Color(0xFF9A3412))),
+                  ),
+                ] else ...[
                 Row(
                   children: [
                     // 22 May 2026: Dokunmatik POS — InkWell + min 56
@@ -5367,7 +5652,10 @@ class _AddItemModalState extends State<AddItemModal> {
                     contentPadding: const EdgeInsets.symmetric(vertical: 16),
                   ),
                 ),
+                ],
               ],
+            ),
+              ),
             ),
             actionsAlignment: MainAxisAlignment.spaceEvenly,
             actionsPadding: const EdgeInsets.fromLTRB(16, 0, 16, 16),
@@ -5375,6 +5663,32 @@ class _AddItemModalState extends State<AddItemModal> {
               SizedBox(width: 140, height: 50, child: ElevatedButton(onPressed: () => Navigator.pop(ctx), style: ElevatedButton.styleFrom(backgroundColor: Colors.white, foregroundColor: _St.notr, side: const BorderSide(color: Color(0xFFCBD5E1))), child: const Text('İptal', style: TextStyle(fontSize: _St.yaziM)))),
               SizedBox(width: 160, height: 50, child: ElevatedButton(
                 onPressed: () {
+                  if (secili != null) {
+                    final tel = telCtrl.text.trim();
+                    final kod = kodCtrl.text.trim();
+                    if (secili!['phone_required'] == true && tel.isEmpty) {
+                      setDialogState(() => kurumHata = 'Personelin cep telefonunu girin');
+                      return;
+                    }
+                    if (secili!['code_required'] == true && kod.isEmpty) {
+                      setDialogState(() => kurumHata = 'Kurum kodunu girin');
+                      return;
+                    }
+                    if (secili!['phone_or_code'] == true && tel.isEmpty && kod.isEmpty) {
+                      setDialogState(() => kurumHata = 'Telefon ya da kurum kodu girin');
+                      return;
+                    }
+                    Navigator.pop(ctx, {
+                      'type': secili!['discount_type'] == 'amount' ? 'amount' : 'percentage',
+                      'value': ((secili!['discount_value'] as num?) ?? 0).toDouble(),
+                      'agreement_id': (secili!['id'] as num).toInt(),
+                      'agreement_name': '${secili!['name'] ?? ''}',
+                      'phone': tel,
+                      'code': kod,
+                    });
+                    return;
+                  }
+                  if (cevrimdisi) return; // cevrimdisinda elle indirim yok (bilgi notu pencerede)
                   final val = double.tryParse(controller.text);
                   if (val != null && val > 0) Navigator.pop(ctx, {'type': localType, 'value': val});
                 },
@@ -5382,25 +5696,41 @@ class _AddItemModalState extends State<AddItemModal> {
                 child: const Text('Uygula', style: TextStyle(fontSize: _St.yaziM, fontWeight: FontWeight.bold)),
               )),
             ],
-          ),
+          );
+          },
         );
       },
     );
 
     if (result == null) return;
+    // Cevrimdisi kurum: tutar kasada hesaplanir (sunucu kurali); en az adisyon altindaysa uygulanmaz.
+    ({double tutar, double? yuzde})? yerelHesap;
+    if (cevrimdisi && result['agreement_id'] != null) {
+      final a = kurumlar.firstWhere((k) => (k['id'] as num?)?.toInt() == result['agreement_id'], orElse: () => <String, dynamic>{});
+      yerelHesap = a.isEmpty ? null : _kurumIndirimiYerel(a);
+      if (yerelHesap == null) {
+        _showError('Bu kurum indirimi için adisyon en az ${_safeDouble(a['min_order_amount']).toStringAsFixed(2)} TL olmalı');
+        return;
+      }
+    }
     try {
       final indirimSonuc = await widget.apiService.applyDiscount(
         ticketId: widget.ticketId,
         discountType: result['type'],
         discountValue: result['value'],
         waiterId: widget.waiterId,
+        agreementId: result['agreement_id'] as int?,
+        customerPhone: result['phone'] as String?,
+        agreementCode: result['code'] as String?,
+        cevrimdisiTutar: yerelHesap?.tutar,
+        cevrimdisiYuzde: yerelHesap?.yuzde,
       );
       // 1.7.15: sunucu reddi (yuzde > 100, tutar > adisyon, kapali adisyon) "uygulandi" diye gosterilmesin.
       if (indirimSonuc['success'] != true) {
         _showError('İndirim uygulanamadı: ${indirimSonuc['error'] ?? 'bilinmeyen hata'}');
         return;
       }
-      _showSuccess('İndirim uygulandı');
+      _showSuccess(result['agreement_name'] != null ? 'Kurum indirimi uygulandı: ${result['agreement_name']}' : 'İndirim uygulandı');
       await _loadTicketItems();
     } catch (e) {
       _showError('İndirim uygulanamadı: $e');
@@ -5624,6 +5954,7 @@ class _AddItemModalState extends State<AddItemModal> {
             '$sectionName - $tableNumber',
             style: const TextStyle(color: Colors.white, fontSize: _St.yaziM, fontWeight: FontWeight.bold),
           ),
+          _rezervasyonBasligi(), // 21 Ara 2026
           const SizedBox(width: _St.b16),
           // Arama
           Expanded(
@@ -6363,7 +6694,7 @@ class _AddItemModalState extends State<AddItemModal> {
     ];
 
     final btnGroup2 = <Widget>[
-      if (_hasPermission('apply_discount'))
+      if (_indirimDugmesiAcik)
         _buildActionBtnVertical(icon: Icons.percent_rounded, dizilimAnahtari: 'indirim', label: 'İndirim', color: _St.notr, notr: true, onTap: hasItems ? _openDiscountDialog : null),
       if (_hasPermission('transfer_table'))
         _buildActionBtnVertical(icon: Icons.swap_horiz_rounded, dizilimAnahtari: 'masa_degistir', label: 'Masa Değiştir', color: _St.notr, notr: true, onTap: hasItems ? _transferTable : null),
@@ -7494,7 +7825,7 @@ class _AddItemModalState extends State<AddItemModal> {
                   ),
                 ),
               if (_hasPermission('transfer_table')) const SizedBox(width: 6),
-              if (_hasPermission('apply_discount'))
+              if (_indirimDugmesiAcik)
                 Expanded(
                   child: _buildActionBtn(
                     icon: Icons.percent_rounded,

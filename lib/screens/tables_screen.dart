@@ -30,6 +30,7 @@ import '../services/quick_sale_rules.dart'; // 8 Eyl 2026: HIZLI SATIS
 import '../services/quick_sale_flow.dart';
 import '../widgets/quick_sale_host.dart';
 import '../services/masa_acan_etiketi.dart'; // 13 Ara 2026: Web - garson / kasa - garson
+import '../widgets/rezervasyon_dialog.dart'; // 21 Ara 2026: masa ustu R rozeti + olustur/kaldir
 
 class TablesScreen extends StatefulWidget {
   final StorageService storageService;
@@ -363,6 +364,8 @@ class _TablesScreenState extends State<TablesScreen> {
         }
       }
       if (gelen.isEmpty) return false;
+      // 21 Ara 2026: rezervasyon rozeti alanlari olmayan (eski sunucu) push satiri rozeti silmesin -> tam fetch.
+      if (!gelen.values.every((m) => m.containsKey('reservation_id'))) return false;
       // Bilinmeyen masa id'si (yeni masa eklenmis) → tam fetch gerekir.
       final mevcutIdler = _tables.map((t) => _safeInt(t['id'])).whereType<int>().toSet();
       if (!gelen.keys.every(mevcutIdler.contains)) return false;
@@ -2002,8 +2005,12 @@ class _TablesScreenState extends State<TablesScreen> {
       tableGradient = theme.backgroundGradient;
     }
 
+    // 21 Ara 2026: panelde "Isletmede gozuksun" isaretli bugunun rezervasyonu -> "R - AD SOYAD - SAAT"
+    final rezEtiket = rezervasyonEtiketi(table);
+
     return GestureDetector(
       onTap: () => _openTable(table),
+      onLongPress: () => _rezervasyonMenusu(table), // 21 Ara 2026: rezervasyon olustur / kaldir (yetkili)
       child: LayoutBuilder(
         builder: (ctx, constraints) {
           // 22 May 2026: Tum metin/padding kutu boyutuna gore olcekleniyor.
@@ -2025,7 +2032,7 @@ class _TablesScreenState extends State<TablesScreen> {
               : (hasPrintFailed
                   ? const Color(0xFFF97316).withValues(alpha: 0.45)
                   : (isOccupied ? tableBorder.withValues(alpha: 0.28) : Colors.black.withValues(alpha: 0.04)));
-          return Container(
+          final kart = Container(
             decoration: BoxDecoration(
               gradient: isOccupied ? tableGradient : null,
               color: isOccupied ? null : Colors.white,
@@ -2204,9 +2211,80 @@ class _TablesScreenState extends State<TablesScreen> {
               ],
             ),
           );
+          if (rezEtiket == null) return kart;
+          // Rozet kartin UST KENARINA oturur (icerigi itmez -> kucuk kartta tasma yok).
+          return Stack(
+            clipBehavior: Clip.none,
+            children: [
+              Positioned.fill(child: kart),
+              Positioned(
+                top: -sp(8),
+                left: sp(4),
+                right: sp(4),
+                child: Center(
+                  child: Container(
+                    padding: EdgeInsets.symmetric(horizontal: sp(7), vertical: sp(2)),
+                    decoration: BoxDecoration(
+                      color: kRezervasyonRenk,
+                      borderRadius: BorderRadius.circular(999),
+                      border: Border.all(color: Colors.white, width: 1.5),
+                      boxShadow: [BoxShadow(color: kRezervasyonRenk.withValues(alpha: 0.35), blurRadius: 6, offset: const Offset(0, 2))],
+                    ),
+                    child: FittedBox(
+                      fit: BoxFit.scaleDown,
+                      child: Text(
+                        rezEtiket,
+                        maxLines: 1,
+                        style: TextStyle(color: Colors.white, fontSize: fs(10), fontWeight: FontWeight.w800, height: 1.1),
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+            ],
+          );
         },
       ),
     );
+  }
+
+  /// 21 Ara 2026: masa kartina uzun basinca rezervasyon menusu (yetki: reservation).
+  Future<void> _rezervasyonMenusu(Map<String, dynamic> table) async {
+    final tableId = (table['id'] as num?)?.toInt();
+    if (tableId == null) return;
+    // Yetkisizde sessiz: ozellik cogu isletmede kapali, her uzun basista uyari gurultu olurdu.
+    if (!rezervasyonYetkisi(widget.apiService, widget.waiter)) return;
+    final waiterId = (widget.waiter['id'] as num).toInt();
+    final masaAdi = (table['table_number'] ?? 'Masa $tableId').toString();
+    final rid = rezervasyonId(table);
+    final secim = await showModalBottomSheet<String>(
+      context: context,
+      builder: (ctx) => SafeArea(
+        child: Column(mainAxisSize: MainAxisSize.min, children: [
+          ListTile(title: Text(masaAdi, style: const TextStyle(fontWeight: FontWeight.w800))),
+          if (rid != null)
+            ListTile(
+              leading: const Icon(Icons.event_busy, color: Color(0xFFDC2626)),
+              title: const Text('Rezervasyonu kaldır'),
+              subtitle: Text(rezervasyonEtiketi(table) ?? ''),
+              onTap: () => Navigator.of(ctx).pop('kaldir'),
+            ),
+          ListTile(
+            leading: const Icon(Icons.event_available, color: kRezervasyonRenk),
+            title: const Text('Rezervasyon oluştur'),
+            onTap: () => Navigator.of(ctx).pop('olustur'),
+          ),
+        ]),
+      ),
+    );
+    if (!mounted || secim == null) return;
+    final ok = secim == 'kaldir'
+        ? await rezervasyonKaldirDialog(context,
+            api: widget.apiService, reservationId: rid!, waiterId: waiterId, etiket: rezervasyonEtiketi(table) ?? '')
+        : (await rezervasyonOlusturDialog(context,
+                api: widget.apiService, tableId: tableId, waiterId: waiterId, masaAdi: masaAdi)) !=
+            null;
+    if (ok && mounted) _loadData(silent: true);
   }
 
 

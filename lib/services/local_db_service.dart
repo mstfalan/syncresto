@@ -1623,12 +1623,39 @@ class LocalDbService {
       }
     }), opName: 'cacheTables');
     _lastTablesHash = hash;
+    // 21 Ara 2026 REZERVASYON CEVRIMDISI: masa rozeti (R - AD - SAAT) cached_tables'ta kolon olmadan (surum
+    // atlatmadan) ayar onbellegine yazilir; getCachedTables birlestirir. Yalniz rozeti olan masalar tutulur.
+    try {
+      final rez = <String, dynamic>{};
+      for (final t in tables) {
+        if (t['reservation_id'] != null && t['id'] != null) {
+          rez['${t['id']}'] = {
+            'reservation_id': t['reservation_id'],
+            'reservation_name': t['reservation_name'],
+            'reservation_time': t['reservation_time'],
+          };
+        }
+      }
+      await cacheSettings({'_pos_masa_rezervasyon': rez});
+    } catch (_) {}
   }
 
   // Masaları getir
   Future<List<Map<String, dynamic>>> getCachedTables() async {
     final db = await database;
-    return await db.query('cached_tables');
+    final rows = await db.query('cached_tables');
+    // 21 Ara 2026: cevrimdisinda rezervasyon rozeti (cacheTables'ta ayar onbellegine yazilan son durum).
+    Map<String, dynamic> rez = const {};
+    try {
+      final d = await getCachedSettingJson('_pos_masa_rezervasyon');
+      if (d is Map) rez = Map<String, dynamic>.from(d);
+    } catch (_) {}
+    if (rez.isEmpty) return rows;
+    return rows.map((r) {
+      final ek = rez['${r['id']}'];
+      if (ek is! Map) return r;
+      return {...r, ...Map<String, dynamic>.from(ek)};
+    }).toList();
   }
 
   // ==================== YAZICI CACHE (v8) ====================
@@ -2617,7 +2644,7 @@ class LocalDbService {
     final db = await database;
     final r = await db.rawQuery('''
       SELECT id FROM sync_queue
-       WHERE action IN ('add_item','update_item','delete_item')
+       WHERE action IN ('add_item','update_item','delete_item','discount')
          AND status IN ('pending','in_progress')
          AND (payload LIKE ? OR payload LIKE ?)
        ORDER BY id DESC LIMIT 1
@@ -2632,7 +2659,7 @@ class LocalDbService {
     final db = await database;
     final r = await db.rawQuery('''
       SELECT 1 FROM sync_queue
-       WHERE action IN ('add_item','update_item','delete_item')
+       WHERE action IN ('add_item','update_item','delete_item','discount')
          AND status IN ('pending','in_progress')
          AND retry_count < max_retries
          AND (payload LIKE ? OR payload LIKE ?)
@@ -2644,6 +2671,83 @@ class LocalDbService {
       if (oncekiSyncId != null) oncekiSyncId,
     ]);
     return r.isNotEmpty;
+  }
+
+  /// 21 Ara 2026 CEVRIMDISI KURUM INDIRIMI: yerel adisyona tutari yazar + kuyruga 'discount' birakir.
+  /// Sira: bu adisyonun bekleyen son kalem kaydina bagimli (kalemler ONCE gider); kapanis da _lastPendingItemSyncId
+  /// ile bu kayda bagimli olur (indirim kapanistan ONCE gider). payload 'local_ticket_id' ILK anahtar (LIKE eslesmesi).
+  Future<void> kurumIndirimiYerelUygula({
+    required int localTicketId,
+    required int agreementId,
+    required int waiterId,
+    String? telefon,
+    required double tutar,
+    double? yuzde,
+  }) async {
+    final db = await database;
+    final ticket = await getLocalTicket(localTicketId);
+    if (ticket == null) return;
+    final dependsOn = await _lastPendingItemSyncId(localTicketId) ?? _resolveDependsOn(ticket);
+    final sub = (ticket['subtotal'] as num?)?.toDouble() ?? 0;
+    await db.update(
+      'local_tickets',
+      {
+        'discount_amount': tutar,
+        'discount_type': yuzde != null ? 'percentage' : 'amount',
+        'discount_percent': yuzde,
+        'total': sub - tutar,
+      },
+      where: 'local_id = ?',
+      whereArgs: [localTicketId],
+    );
+    await addToSyncQueue(
+      action: 'discount',
+      entityType: 'ticket',
+      localId: localTicketId,
+      payload: {
+        'local_ticket_id': localTicketId,
+        'agreement_id': agreementId,
+        'waiter_id': waiterId,
+        if (telefon != null && telefon.trim().isNotEmpty) 'customer_phone': telefon.trim(),
+        'tutar': tutar,
+      },
+      description: 'Masa ${ticket['table_number'] ?? ''}: Kurum indirimi (çevrimdışı)',
+      dependsOnSyncId: dependsOn,
+    );
+  }
+
+  /// 21 Ara 2026: adisyonun kuyrukta BEKLEYEN (pending) kurum indirimi kaydi; yoksa null.
+  /// in_progress olan (o an gonderiliyor) dokunulmaz -> null.
+  Future<Map<String, dynamic>?> bekleyenKurumIndirimi(int localTicketId) async {
+    final db = await database;
+    final r = await db.rawQuery('''
+      SELECT id, payload FROM sync_queue
+       WHERE action = 'discount' AND status = 'pending'
+         AND (payload LIKE ? OR payload LIKE ?)
+       ORDER BY id DESC LIMIT 1
+    ''', ['%"local_ticket_id":$localTicketId,%', '%"local_ticket_id":$localTicketId}%']);
+    if (r.isEmpty) return null;
+    Map<String, dynamic> yuk = {};
+    try { final d = jsonDecode('${r.first['payload']}'); if (d is Map) yuk = Map<String, dynamic>.from(d); } catch (_) {}
+    return {'sync_id': r.first['id'], 'payload': yuk};
+  }
+
+  /// Bekleyen kurum indirimi kaydini siler (yalniz hala pending ise). Silindiyse true.
+  Future<bool> kurumIndirimiKaydiniSil(int syncId) async {
+    final db = await database;
+    final n = await db.delete('sync_queue', where: "id = ? AND action = 'discount' AND status = 'pending'", whereArgs: [syncId]);
+    return n > 0;
+  }
+
+  /// Yerel adisyondan kurum indirimini kaldirir (en az tutarin altina dustu).
+  Future<void> yerelIndirimiKaldir(int localTicketId) async {
+    final db = await database;
+    final t = await getLocalTicket(localTicketId);
+    if (t == null) return;
+    await db.update('local_tickets', {
+      'discount_amount': 0, 'discount_type': null, 'discount_percent': null,
+      'total': (t['subtotal'] as num?)?.toDouble() ?? 0,
+    }, where: 'local_id = ?', whereArgs: [localTicketId]);
   }
 
   Future<void> closeLocalTicket({

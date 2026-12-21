@@ -5838,8 +5838,9 @@ class _AddItemModalState extends State<AddItemModal> {
     final ham = d is num ? d.toDouble() : double.tryParse(d.toString()) ?? 0;
     // 21 Ara 2026 (Mustafa: "indirim uyguladim, urunu sildim, indirim kaliyor"): indirim kalan kalemlere gore
     // gosterilir — sunucunun _yuzdeIndirimiYenidenOlcekle kuraliyla ayni. Yuzde (kurumsuz) -> oran x (ara toplam - ikram);
-    // elle tutar -> girilen tutar (manual_tutar) ile kalan taban'in kucugu; her durumda taban asilmaz. Cevrimdisinda da
-    // ayni sonuc (sunucu yaniti gelince zaten ayni deger yazili olur).
+    // elle tutar -> girilen tutar (manual_tutar) ile kalan taban'in kucugu; her durumda taban asilmaz.
+    // CEVRIMDISI: yerel adisyonda kirilim yok -> yalniz tabana kirpilir; sunucu da cevrimdisi kuyruktan gelen kalem/kapanis
+    // isleminde yeniden olceklemez (is_offline) -> kasanin tahsil ettigi = sunucunun yazdigi (final_total GREATEST(0, ...)).
     if (ham <= 0 && _ticketInfo!['discount_breakdown'] == null && _ticketInfo!['discount_percent'] == null) return 0;
     final taban = (_ticketSubtotal - _ikramTotal) < 0 ? 0.0 : (_ticketSubtotal - _ikramTotal);
     Map? bd;

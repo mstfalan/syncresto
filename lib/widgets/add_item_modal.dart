@@ -9,6 +9,7 @@ import 'package:flutter/services.dart'; // 1.7.13: barkod okuyucu tus yakalama
 import 'package:provider/provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import '../services/api_service.dart';
+import '../services/indirim_yetkisi.dart';
 import '../services/quick_sale_rules.dart'; // 8 Eyl 2026: gizli hizli-satis masalari secicilerde gorunmez
 import '../services/ikram_rules.dart';
 import '../services/zayi_kurallari.dart'; // 1.7.13 ZAYI
@@ -366,12 +367,10 @@ class _AddItemModalState extends State<AddItemModal> {
 
   /// 21 Ara 2026 CEVRIMDISI KURUM INDIRIMI: cevrimicinde eskisi gibi; cevrimdisinda garsonun KAYITLI yetkisi
   /// (permissions Map, apply_discount == true) varsa acik — pencerede yalniz kasada secilen kurumlar uygulanir.
-  bool get _indirimDugmesiAcik {
-    if (_hasPermission('apply_discount')) return true;
-    if (widget.apiService.isOnline) return false;
-    final raw = widget.waiter?['permissions'];
-    return raw is Map && raw['apply_discount'] == true;
-  }
+  /// 21 Ara 2026 INDIRIM YETKILERI AYRI: kampanya / kupon / kurum / elle — en az biri acik ise dugme gorunur;
+  /// pencerede yalniz yetkili bolumler cikar (IndirimYetkisi, sunucu _indirimIzni ile ayni kural).
+  bool _indirimIzni(String tur) => IndirimYetkisi.izinVar(widget.waiter?['permissions'], tur);
+  bool get _indirimDugmesiAcik => IndirimYetkisi.herhangi(widget.waiter?['permissions']);
 
   /// Cevrimdisi kurum indirimi tutari — sunucu discount() ile AYNI kural: taban = ara toplam - ikram/zayi -
   /// combo kalemleri; yuzde ise oran x taban, tavan (max_discount), en az adisyon (min_order_amount); taban asilmaz.
@@ -5520,14 +5519,23 @@ class _AddItemModalState extends State<AddItemModal> {
     // bekleme sirasinda tekrar basilirsa ikinci pencere acilmaz.
     if (_indirimAciliyor) return;
     _indirimAciliyor = true;
-    List<Map<String, dynamic>> kurumlar;
+    List<Map<String, dynamic>> kurumlar = [];
     // 21 Ara 2026 KASA KAMPANYASI: cevrimicide liste + tutar sunucudan; cevrimdisinda kodsuz kampanyalar yerelde hesaplanir.
     List<Map<String, dynamic>> kampanyalar = [];
+    // 21 Ara 2026 INDIRIM YETKILERI AYRI: yetkisi olmayan bolum hic gosterilmez (sunucu da ayni kurali uygular)
+    final izinKampanya = _indirimIzni(IndirimYetkisi.kampanya);
+    final izinKupon = _indirimIzni(IndirimYetkisi.kupon);
+    final izinKurum = _indirimIzni(IndirimYetkisi.kurum);
+    final izinElle = _indirimIzni(IndirimYetkisi.elle);
     try {
-      kurumlar = widget.apiService.isOnline
-          ? await widget.apiService.getAgreements().timeout(const Duration(seconds: 3), onTimeout: () => widget.apiService.anlasmaOnbellegi)
-          : await widget.apiService.anlasmalarOnbellekten();
-      if (widget.apiService.isOnline) {
+      if (izinKurum) {
+        kurumlar = widget.apiService.isOnline
+            ? await widget.apiService.getAgreements().timeout(const Duration(seconds: 3), onTimeout: () => widget.apiService.anlasmaOnbellegi)
+            : await widget.apiService.anlasmalarOnbellekten();
+      }
+      if (!izinKampanya && !izinKupon) {
+        // kampanya/kupon yetkisi yok: liste istenmez
+      } else if (widget.apiService.isOnline) {
         unawaited(widget.apiService.kasaKampanyalariniTazele());
         final ks = await widget.apiService
             .adisyonKampanyalari(ticketId: widget.ticketId, waiterId: widget.waiterId)
@@ -5535,7 +5543,7 @@ class _AddItemModalState extends State<AddItemModal> {
         if (ks['success'] == true && ks['kampanyalar'] is List) {
           kampanyalar = (ks['kampanyalar'] as List).whereType<Map>().map((e) => Map<String, dynamic>.from(e)).toList();
         }
-      } else {
+      } else if (izinKampanya) {
         final simdi = DateTime.now();
         for (final k in await widget.apiService.kampanyalarOnbellekten()) {
           final t = _kampanyaYerel(k, simdi);
@@ -5546,6 +5554,13 @@ class _AddItemModalState extends State<AddItemModal> {
       _indirimAciliyor = false;
     }
     if (!mounted) return;
+    // kupon cipi yalniz kupon yetkisiyle, kodsuz kampanya yalniz kampanya yetkisiyle (sunucu da suzer)
+    kampanyalar = kampanyalar.where((k) => k['kupon'] == true ? izinKupon : izinKampanya).toList();
+    final indirimVar = _ticketDiscount > 0 || _indirimKaydiVar;
+    if (widget.apiService.isOnline && !izinElle && !izinKupon && kurumlar.isEmpty && kampanyalar.isEmpty && !indirimVar) {
+      _showError('Bu adisyona uygulayabileceğiniz kampanya ya da kurum indirimi yok');
+      return;
+    }
     // 21 Ara 2026 CEVRIMDISI: kurum kodu/personel listesi kasaya hic gelmez (guvenlik) -> cevrimdisinda yalniz
     // dogrulamasiz (kasada secilen) kurumlar uygulanabilir; elle indirim eskisi gibi yalniz cevrimici.
     final cevrimdisi = !widget.apiService.isOnline;
@@ -5569,6 +5584,7 @@ class _AddItemModalState extends State<AddItemModal> {
         Map<String, dynamic>? seciliKampanya;
         final kuponCtrl = TextEditingController();
         String? kuponHata;
+        String? secimHata; // elle indirim yetkisi yokken secimsiz "Uygula"
         bool kuponSorgu = false;
         var kampListe = List<Map<String, dynamic>>.from(kampanyalar);
         String para(dynamic v) {
@@ -5595,10 +5611,10 @@ class _AddItemModalState extends State<AddItemModal> {
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
                 // 21 Ara 2026 KASA KAMPANYASI: panelde "isletmede de gecerli" isaretli kampanyalar (tutar sunucudan)
-                if (kampListe.isNotEmpty || !cevrimdisi) ...[
+                if (kampListe.isNotEmpty || (!cevrimdisi && izinKupon)) ...[
                   const Text('Kampanyalar', style: TextStyle(fontSize: _St.yaziS, fontWeight: FontWeight.bold, color: Color(0xFF4338CA))),
                   const SizedBox(height: 8),
-                  if (kampListe.isEmpty)
+                  if (kampListe.isEmpty && izinKampanya)
                     const Text('Bu adisyona uygulanabilir kampanya yok', style: TextStyle(fontSize: _St.yaziS, color: _St.notr)),
                   Wrap(
                     spacing: 8,
@@ -5652,7 +5668,7 @@ class _AddItemModalState extends State<AddItemModal> {
                       );
                     }).toList(),
                   ),
-                  if (!cevrimdisi) ...[
+                  if (!cevrimdisi && izinKupon) ...[
                     const SizedBox(height: 10),
                     Row(children: [
                       Expanded(
@@ -5816,7 +5832,9 @@ class _AddItemModalState extends State<AddItemModal> {
                     child: const Text('Çevrimdışı: yalnız yukarıdaki kurum ve kampanya indirimleri uygulanabilir. Elle indirim, kupon ve kod / telefon isteyen kurumlar için internet gerekir.',
                         style: TextStyle(fontSize: _St.yaziS, color: Color(0xFF9A3412))),
                   ),
-                ] else ...[
+                ] else if (!izinElle && secimHata != null) ...[
+                  Text(secimHata!, style: const TextStyle(color: Color(0xFFDC2626), fontSize: _St.yaziS)),
+                ] else if (izinElle) ...[
                 Row(
                   children: [
                     // 22 May 2026: Dokunmatik POS — InkWell + min 56
@@ -5920,7 +5938,10 @@ class _AddItemModalState extends State<AddItemModal> {
                     });
                     return;
                   }
-                  if (cevrimdisi) return; // cevrimdisinda elle indirim yok (bilgi notu pencerede)
+                  if (cevrimdisi || !izinElle) { // cevrimdisinda / elle indirim yetkisi yoksa elle indirim yok
+                    setDialogState(() => secimHata = 'Bir kampanya ya da kurum seçin');
+                    return;
+                  }
                   final val = double.tryParse(controller.text);
                   if (val != null && val > 0) Navigator.pop(ctx, {'type': localType, 'value': val});
                 },

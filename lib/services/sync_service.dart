@@ -991,7 +991,8 @@ class SyncService {
     // kalem gecici hatayla beklerken son kalem gecerse kapanis gidiyor, onceki kalem sonra KAPALI adisyona
     // yaziliyordu (final_total eksik). Bu adisyonun kendinden once kuyruga girmis bekleyen kalem kaydi varsa
     // kapanis/iptal bu tur BEKLER (hata sayilmaz, deneme hakki yemez). failed/dead_letter kalem kilitlemez.
-    if (entityType == 'ticket' && (action == 'close' || action == 'void') && localId != null) {
+    // 21 Ara 2026 (Fable D-6): cevrimdisi kurum indirimi de ayni kapidan gecer (onceki kalem beklerken eksik kalemle gitmesin).
+    if (entityType == 'ticket' && (action == 'close' || action == 'void' || action == 'discount') && localId != null) {
       try {
         // Fable 5: ApiService'te kaydi SUREN (henuz kuyruga yazilmamis) ekleme varsa da bekle.
         if (suruyorUrunKaydiSayaci() > 0 ||
@@ -1171,7 +1172,8 @@ class SyncService {
             final r = await db.query('sync_queue', columns: ['retry_count', 'max_retries'], where: 'id = ?', whereArgs: [syncId], limit: 1);
             final deneme = r.isNotEmpty ? (r.first['retry_count'] as int? ?? 0) : 0;
             final azami = r.isNotEmpty ? (r.first['max_retries'] as int? ?? 3) : 3;
-            if ((kod >= 400 && kod < 500) || deneme + 1 >= azami) {
+            // (Fable D-3) yalniz kalici retler (403 yetki, 422) aninda; 401/408/429 gibi gecici 4xx ve 5xx son denemede.
+            if (kod == 403 || kod == 422 || deneme + 1 >= azami) {
               await _localDb.markSyncComplete(syncId);
               _logService.logSyncError('Kurum indirimi iletilemedi ($kod), adisyon indirimsiz kapanacak: ${payload['tutar']} TL tahsilat farki', operation: 'ticket_discount');
               return true;
@@ -1197,7 +1199,14 @@ class SyncService {
               });
             } on DioException catch (e2) {
               final k2 = e2.response?.statusCode;
-              if (k2 != null && k2 >= 400 && k2 < 500) {
+              // (Fable D-4) sabit tutar yedegi de kapanisi kilitlemesin: 4xx aninda, digerleri son denemede tamamlanir.
+              var sonDeneme = false;
+              try {
+                final db2 = await _localDb.database;
+                final r2 = await db2.query('sync_queue', columns: ['retry_count', 'max_retries'], where: 'id = ?', whereArgs: [syncId], limit: 1);
+                if (r2.isNotEmpty) sonDeneme = ((r2.first['retry_count'] as int? ?? 0) + 1) >= (r2.first['max_retries'] as int? ?? 3);
+              } catch (_) {}
+              if ((k2 != null && k2 >= 400 && k2 < 500) || sonDeneme) {
                 // kalici ret (tutar > taban, yetki yok): kayit kapanir, kapanis kilitlenmez; fark loglanir.
                 await _localDb.markSyncComplete(syncId);
                 _logService.logSyncError('Kurum indirimi sabit tutar olarak da yazilamadi ($k2): $tutar TL — kasa tahsilati ile sunucu cirosu farkli olabilir', operation: 'ticket_discount');

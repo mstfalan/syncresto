@@ -1,4 +1,5 @@
 import 'kalem_bolme.dart'; // 21 Ara 2026 cevrimdisi bolme oynatma
+import 'olay_zamani.dart'; // 23 Ara 2026: cevrimdisi satis satildigi ana yazilir
 import 'dart:async';
 import 'dart:convert';
 import 'dart:math';
@@ -16,6 +17,7 @@ import 'mark_printed_tekrar.dart';
 import 'websocket_service.dart';
 import 'performans_olcum.dart';
 import 'kuyruk_hata_sinifi.dart'; // 13 Ara 2026 denetim Y1
+import 'odenmis_iptal_kurali.dart';
 
 /// API key geçersiz veya pasif olduğunda fırlatılır
 class ApiKeyInvalidException implements Exception {
@@ -1037,6 +1039,7 @@ class SyncService {
         if (payload['waiter_id'] != null) 'waiter_id': payload['waiter_id'],
         'paid_discounts': sunucuPaylar,
         'is_offline': true,
+        ...await _olayZamani(syncId), // 23 Ara 2026: odemenin alindigi an
       });
       // Fable O4: sunucunun odedigi kalem sayisi istenenden azsa (kalem iptal/tasindi ya da zaten odenmis) IZ birak
       final pi = r.data is Map ? r.data['paid_items'] : null;
@@ -1368,6 +1371,19 @@ class SyncService {
     }
   }
 
+  /// 23 Ara 2026 OLAY ZAMANI: kuyruk kaydinin yazildigi an (= islemin kasada yapildigi an) + bu denemenin gonderim ani.
+  /// Acilis, kalem ekleme, kalem odeme ve kapanis isteklerine eklenir (olay_zamani.dart). Okunamazsa bos doner.
+  Future<Map<String, dynamic>> _olayZamani(int syncId) async {
+    try {
+      final db = await _localDb.database;
+      final r = await db.query('sync_queue', columns: ['created_at'], where: 'id = ?', whereArgs: [syncId], limit: 1);
+      if (r.isEmpty) return const <String, dynamic>{};
+      return olayZamaniAlanlari(r.first['created_at']);
+    } catch (_) {
+      return const <String, dynamic>{};
+    }
+  }
+
   Future<bool> _syncTicket(String action, int? localId, Map<String, dynamic> payload, int syncId) async {
     switch (action) {
       case 'create':
@@ -1382,6 +1398,7 @@ class SyncService {
           'customer_count': payload['customer_count'] ?? 1,
           'is_offline': true, // Server'a offline'dan geldiğini bildir
           'offline_ticket_number': offlineTicketNumber, // OFFLINE-5-A1B2C3D4 formatında
+          ...await _olayZamani(syncId), // 23 Ara 2026: acilis ani
         });
 
         if (response.data['success'] == true) {
@@ -1434,6 +1451,7 @@ class SyncService {
             'discount_amount': payload['discount_amount'] ?? 0,
             if (payload['discount_type'] != null) 'discount_type': payload['discount_type'],
             'is_offline': true, // yetki bypass icin
+            ...await _olayZamani(syncId), // 23 Ara 2026: kapanis ani
           });
         } on DioException catch (e) {
           if (e.response?.statusCode == 404) {
@@ -1584,7 +1602,15 @@ class SyncService {
             _logService.logSync('Ticket void 404 (zaten iptal/yok) tamam sayildi', operation: 'ticket_void', count: 1);
             return true;
           }
+          if (OdenmisIptalKurali.sunucuReddiMi(e.response?.data)) {
+            return await _odenmisIptalReddiniIsle(syncId, localId, voidServerId, e.response?.data);
+          }
           rethrow;
+        }
+        // 23 Ara 2026 IS KURALI: sunucu "odemesi alinmis kalem var" diye iptali REDDETTI (cevrimdisi tekrarda
+        // 200 + success:false). Adisyon sunucuda ACIK ve parasi yerinde; kayit kapanir, yerel iptal geri alinir.
+        if (voidResponse.statusCode == 200 && OdenmisIptalKurali.sunucuReddiMi(voidResponse.data)) {
+          return await _odenmisIptalReddiniIsle(syncId, localId, voidServerId, voidResponse.data);
         }
         if (voidResponse.statusCode == 200) {
           await _localDb.markSyncComplete(syncId);
@@ -1683,6 +1709,36 @@ class SyncService {
     // Bilinmeyen action -> sonsuz pending olmasin.
     await _localDb.markSyncFailed(syncId, 'Bilinmeyen sync action (ticket switch)');
     return false;
+  }
+
+  /// 23 Ara 2026: kuyruktaki adisyon iptalini sunucu "odenmis kalem" kuraliyla reddetti. Tekrar denemek basaramaz
+  /// (kalici is kurali) -> kayit TAMAM sayilir (ona bagli kayitlar olmesin), yerel adisyon yeniden ACILIR ki masa
+  /// bos gorunup para unutulmasin; iz hata gunlugune duser.
+  Future<bool> _odenmisIptalReddiniIsle(int syncId, int? localId, int serverId, dynamic govde) async {
+    var geriAlindi = false;
+    if (localId != null) {
+      try {
+        geriAlindi = await _localDb.iptaliGeriAl(localId);
+      } catch (e) {
+        print('[Sync] iptal geri alma hatasi: $e');
+      }
+    }
+    // Sunucu adisyonu acik birakirken odenmemis kalemleri iptal ettiyse (kismi_iptal) yerel kalemler de iptal isaretlenir:
+    // yeniden acilan adisyon ilk aynalamayi beklemeden dogru tutari gosterir. Kuyruga bir sey yazmaz.
+    try {
+      final iptalIdleri = OdenmisIptalKurali.kismiIptalIdleri(govde);
+      if (iptalIdleri.isNotEmpty) await _localDb.cancelLocalItemsByServerIds(iptalIdleri);
+    } catch (e) {
+      print('[Sync] kismi iptal yerel yansitma hatasi: $e');
+    }
+    await _localDb.markSyncComplete(syncId);
+    final mesaj = (govde is Map && govde['error'] != null) ? govde['error'].toString() : 'odemesi alinmis kalem var';
+    print('[Sync] Ticket void REDDEDILDI (odenmis kalem): server=$serverId, yerel geri alindi=$geriAlindi');
+    _logService.logSyncError(
+      'Adisyon iptali sunucuda reddedildi, adisyon acik birakildi (server=$serverId, yerel geri alindi=$geriAlindi): $mesaj',
+      operation: 'ticket_void',
+    );
+    return true;
   }
 
   // Server ticket ID resolve: 3 yol — sync_queue.server_id, local cache, depends_on
@@ -1823,6 +1879,7 @@ class SyncService {
           if (payload['weigh_amount'] != null) 'weigh_factor': payload['weigh_factor'],
           if (payload['weigh_amount'] != null) 'weigh_manual': payload['weigh_manual'] == true,
           'is_offline': true, // Offline sync - kapalı ticket'a da eklenebilir
+          ...await _olayZamani(syncId), // 23 Ara 2026: kalemin eklendigi an
         });
 
         if (response.data['success'] == true) {
@@ -2064,6 +2121,11 @@ class SyncService {
           });
           if (delRes.statusCode == 200) {
             await _localDb.markSyncComplete(syncId);
+            if (OdenmisIptalKurali.sunucuReddiMi(delRes.data)) {
+              // 23 Ara 2026: sunucu odemesi alinmis kalemin iptalini reddetti (kalem sunucuda duruyor, sonraki cekimde geri gelir)
+              _logService.logSyncError('Urun iptali sunucuda reddedildi (odemesi alinmis): item=$deleteItemId', operation: 'item_delete');
+              return true;
+            }
             print('[Sync] Item delete sync başarılı: item=$deleteItemId');
             _logService.logSync('Item delete sync basarili', operation: 'item_delete', count: 1);
             return true;

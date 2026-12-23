@@ -921,10 +921,46 @@ void main() {
       await ac('İndirim', 'İndirim', 'İptal');
       await ac('Nakit Kapat', 'Öde ve Kapat', 'İptal');
       await ac('Yaz+Nakit', 'Devam edilsin mi', 'İptal');
-      await ac('Adisyon İptal', 'Adisyon İptal Sebebi', 'Vazgeç');
+      // 23 Ara 2026 IS KURALI: bu adisyonda odemesi alinmis kalem (902, 300 TL) var -> sebep penceresi ACILMAZ,
+      // "odeme alinmis" uyarisi cikar (tutar + ne yapilacagi); iptal cagrisi gitmez.
+      await tester.ensureVisible(find.text('Adisyon İptal').first);
+      await tester.pump();
+      await tester.tap(find.text('Adisyon İptal').first);
+      await bekle();
+      expect(find.text('Ödeme Alınmış — İptal Edilemez'), findsOneWidget);
+      expect(find.textContaining('Bu adisyondan 300,00 TL ödeme alınmış'), findsOneWidget);
+      expect(find.textContaining('adisyonu kapatın'), findsOneWidget);
       expect(find.text('Adisyon İptal Sebebi'), findsNothing);
+      if (gercekYaziTipi) expect(tester.takeException(), isNull, reason: 'odeme alinmis uyarisinda tasma');
+      await tester.tap(find.text('Tamam').last);
+      await bekle();
+      expect(find.text('Ödeme Alınmış — İptal Edilemez'), findsNothing);
       const yasak = ['payItems', 'closeTicket', 'voidTicket', 'ikram', 'Discount', 'cancelItem'];
       expect(api.cagrilar.where((c) => yasak.any((y) => c.toString().contains(y))), isEmpty, reason: api.cagrilar.toString());
+    });
+
+    // 23 Ara 2026: odemesi alinmis kalem YOKSA Adisyon Iptal eskisi gibi sebep penceresini acar.
+    testWidgets('Adisyon Iptal: odeme alinmamis adisyonda sebep penceresi 1024x768 tasmadan acilir, vazgecilir', (tester) async {
+      SharedPreferences.setMockInitialValues({});
+      final api = _PencereApi()..odemesiz = true;
+      await ekraniAc(tester, api, onClose: () {}, boyut: const Size(1024, 768), anaRenk: '#000000');
+      Future<void> bekle() async {
+        for (var i = 0; i < 10; i++) {
+          await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 20)));
+          await tester.pump(const Duration(milliseconds: 60));
+        }
+      }
+      await tester.ensureVisible(find.text('Adisyon İptal').first);
+      await tester.pump();
+      await tester.tap(find.text('Adisyon İptal').first);
+      await bekle();
+      expect(find.text('Adisyon İptal Sebebi'), findsOneWidget);
+      expect(find.text('Ödeme Alınmış — İptal Edilemez'), findsNothing);
+      if (gercekYaziTipi) expect(tester.takeException(), isNull, reason: 'Adisyon Iptal penceresinde tasma');
+      await tester.tap(find.text('Vazgeç').last);
+      await bekle();
+      expect(find.text('Adisyon İptal Sebebi'), findsNothing);
+      expect(api.cagrilar.where((c) => c.toString().contains('voidTicket')), isEmpty, reason: api.cagrilar.toString());
     });
 
     // 14 Ara 2026 (Mustafa: "ekranlara gore responsive degil" — Green Chef kasasinda gorselli kartta ad
@@ -1062,9 +1098,16 @@ void main() {
 class _PencereApi extends _KalemliApi {
   bool tekAdet = false;
   String? ilkAd; // 14 Ara 2026: dar satir testi icin uzun urun adi
+  bool odemesiz = false; // 23 Ara 2026: odenmis kalem iptal kilidi testi — true ise hicbir kalem odenmis degil
   @override
   Future<Map<String, dynamic>?> getTableTicket(int tableId) async {
     final t = await super.getTableTicket(tableId);
+    if (odemesiz) {
+      for (final k in ((t!['ticket'] as Map)['items'] as List)) {
+        (k as Map).remove('payment_status');
+        k.remove('payment_method');
+      }
+    }
     if (tekAdet) ((t!['ticket'] as Map)['items'] as List)[0]['quantity'] = 1;
     if (ilkAd != null) ((t!['ticket'] as Map)['items'] as List)[0]['product_name'] = ilkAd;
     return t;

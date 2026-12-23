@@ -4,6 +4,7 @@ import 'package:provider/provider.dart';
 import '../services/api_service.dart';
 import '../services/quick_sale_rules.dart'; // 8 Eyl 2026: gizli hizli-satis masalari secicide gorunmez
 import '../services/zayi_kurallari.dart';
+import '../services/odenmis_iptal_kurali.dart'; // 23 Ara 2026: odenmis kalem iptal kilidi
 import '../services/printer_service.dart';
 import '../services/log_service.dart';
 import '../providers/theme_provider.dart';
@@ -501,8 +502,31 @@ class _TicketModalState extends State<TicketModal> {
     }
   }
 
+  /// 23 Ara 2026: "odemesi alinmis — iptal edilemez" uyarisi (metin duz basilir).
+  Future<void> _odenmisIptalUyarisi(String metin) async {
+    if (!mounted) return;
+    await showDialog<void>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Ödeme Alınmış — İptal Edilemez', style: TextStyle(fontSize: 22, color: Colors.deepOrange)),
+        content: SizedBox(width: 460, child: Text(metin, style: const TextStyle(fontSize: 16))),
+        actionsAlignment: MainAxisAlignment.center,
+        actionsPadding: const EdgeInsets.fromLTRB(16, 0, 16, 16),
+        actions: [
+          SizedBox(width: 180, height: 56, child: ElevatedButton(onPressed: () => Navigator.pop(ctx), child: const Text('Tamam', style: TextStyle(fontSize: 18, fontWeight: FontWeight.bold)))),
+        ],
+      ),
+    );
+  }
+
   Future<void> _voidTicket() async {
     if (_ticket == null) return;
+    // 23 Ara 2026 IS KURALI: odemesi alinmis kalemi olan adisyon iptal edilemez.
+    final odenmisEngel = OdenmisIptalKurali.adisyonEngeli(_ticket!['items'] is List ? _ticket!['items'] as List : null);
+    if (odenmisEngel != null) {
+      await _odenmisIptalUyarisi(odenmisEngel);
+      return;
+    }
 
     final confirmed = await showDialog<bool>(
       context: context,
@@ -535,6 +559,10 @@ class _TicketModalState extends State<TicketModal> {
         waiterId: _waiterId,
       );
       // 1.7.15: sunucu reddi "iptal edildi" diye gosterilmesin.
+      if (iptalSonuc['success'] != true && iptalSonuc['kilit'] == OdenmisIptalKurali.kilit && iptalSonuc['error'] != null) {
+        await _odenmisIptalUyarisi(iptalSonuc['error'].toString()); // 23 Ara 2026
+        return;
+      }
       if (iptalSonuc['success'] != true) {
         _showError('Adisyon iptal edilemedi: ${iptalSonuc['error'] ?? 'bilinmeyen hata'}');
         return;
@@ -547,6 +575,19 @@ class _TicketModalState extends State<TicketModal> {
   }
 
   Future<void> _cancelItem(int itemId) async {
+    // 23 Ara 2026 IS KURALI: odemesi alinmis urun iptal edilemez.
+    {
+      final kalemler = _ticket != null && _ticket!['items'] is List ? _ticket!['items'] as List : const [];
+      for (final k in kalemler) {
+        if (k is Map && _safeInt(k['id']) == itemId) {
+          final engel = OdenmisIptalKurali.kalemEngeli(k);
+          if (engel != null) {
+            await _odenmisIptalUyarisi(engel);
+            return;
+          }
+        }
+      }
+    }
     final confirmed = await showDialog<bool>(
       context: context,
       barrierDismissible: false,

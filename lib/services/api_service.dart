@@ -15,6 +15,7 @@ import 'sync_service.dart';
 import 'auth_failure_classifier.dart'; // 6 Eyl 2026: yanlis PIN cache silmesin
 import 'lan_sync_service.dart';
 import 'log_service.dart';
+import 'odenmis_iptal_kurali.dart';
 import 'istek_olcum.dart';
 import 'websocket_service.dart';
 
@@ -1231,6 +1232,22 @@ class ApiService {
     // 🔴 7 Tem 2026 (Fable teshis): update_item ile ayni id-uzayi + guard-gorunmezlik fix'i
     // (aciklama updateTicketItem offline dalinda).
     var delResolved = await _resolveLocalTicketAndItem(ticketId, itemId);
+    // 23 Ara 2026 IS KURALI: odemesi alinmis kalem CEVRIMDISINDA da iptal edilemez (yerel kayittan; kuyruga girmez).
+    if (delResolved.itemLocalId != null) {
+      try {
+        final kdb = await _localDb.database;
+        final ks = await kdb.query('local_ticket_items',
+            columns: ['status', 'payment_status', 'unit_price', 'quantity', 'paid_discount'],
+            where: 'local_id = ?', whereArgs: [delResolved.itemLocalId], limit: 1);
+        final kEngel = ks.isNotEmpty ? OdenmisIptalKurali.kalemEngeli(ks.first) : null;
+        if (kEngel != null) {
+          _logService.logAction('Urun iptali engellendi: odemesi alinmis', details: {'ticket_id': ticketId, 'item_id': itemId});
+          return {'success': false, 'error': kEngel, 'kilit': OdenmisIptalKurali.kilit};
+        }
+      } catch (kErr) {
+        print('[API] odenmis kalem denetimi atlandi: $kErr');
+      }
+    }
     // 21 Ara 2026 (Fable O3): bolunmus grubun parcasi -> iptal sunucuya ANA satir uzerinden gider (sunucu grubu birlikte
     // iptal eder; kasada bolunmus parcanin sunucu id'si olmayabilir).
     if (delResolved.itemLocalId != null) {
@@ -1456,6 +1473,26 @@ class ApiService {
         : ticketId;
     final serverId = localTicket != null ? localTicket['server_id'] as int? : null;
 
+    // 23 Ara 2026 IS KURALI: odemesi alinmis kalemi olan adisyon iptal edilemez. Yerel kayittan bakilir ->
+    // CEVRIMDISINDA da ayni karar (yerel iptal + kuyruk HIC olusmaz). Cevrimicinde son soz sunucunun (409).
+    if (localTicket != null) {
+      final yerelKalemler = localTicket['items'];
+      final engel = OdenmisIptalKurali.adisyonEngeli(yerelKalemler is List ? yerelKalemler : null);
+      if (engel != null) {
+        _logService.logAction('Adisyon iptali engellendi: odenmis kalem var', details: {
+          'local_ticket_id': resolvedLocalId,
+          'server_id': serverId,
+          'odenen': OdenmisIptalKurali.odenenTutar(yerelKalemler as List),
+        });
+        return {
+          'success': false,
+          'error': engel,
+          'kilit': OdenmisIptalKurali.kilit,
+          'paid_amount': OdenmisIptalKurali.odenenTutar(yerelKalemler),
+        };
+      }
+    }
+
     // 13 Ara 2026 denetim (K2): kaydi suren urun eklemeleri bitmeden kapanis/iptal GITMEZ; bu adisyonun kuyrukta
     // bekleyen kalem kaydi varsa dogrudan sunucuya degil KUYRUK yoluna verilir (bagimlilik zinciri kalemleri
     // once gonderir). Aksi halde sunucu adisyonu eksik tutarla kapatip gec gelen kalemi kapali adisyona yaziyordu
@@ -1512,7 +1549,12 @@ class ApiService {
         // 1.7.15: sunucunun Turkce gerekcesi (or. 409 "Kapanmis adisyon kasadan iptal edilemez") ekrana gitsin.
         final govde = e.response?.data;
         final sunucuMesaji = (govde is Map && govde['error'] != null) ? govde['error'].toString() : null;
-        return {'success': false, 'error': sunucuMesaji ?? e.message, 'status': e.response?.statusCode};
+        return {
+          'success': false,
+          'error': sunucuMesaji ?? e.message,
+          'status': e.response?.statusCode,
+          if (govde is Map && govde['kilit'] != null) 'kilit': govde['kilit'], // 23 Ara 2026: odenmis kalem kilidi
+        };
       }
     }
 

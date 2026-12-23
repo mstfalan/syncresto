@@ -14,6 +14,7 @@ import '../services/parcali_indirim.dart';
 import '../services/toplu_bolme.dart';
 import '../services/quick_sale_rules.dart'; // 8 Eyl 2026: gizli hizli-satis masalari secicilerde gorunmez
 import '../services/ikram_rules.dart';
+import '../services/odenmis_iptal_kurali.dart'; // 23 Ara 2026: odenmis kalem iptal kilidi
 import '../services/zayi_kurallari.dart'; // 1.7.13 ZAYI
 import '../services/kalem_bolme.dart'; // 28 Eki 2026: parcali odemede "Bol" (1 urun N parca) kurallari
 import '../services/printer_service.dart';
@@ -3396,6 +3397,12 @@ class _AddItemModalState extends State<AddItemModal> {
     // KURAL: paketin bir uyesi iptal edilecekse PAKETIN TAMAMI iptal edilir.
     // ⚠️ YETKI KONTROLLERI YUKARIDA, DEGISMEDI. Grup yoksa akis BIREBIR eskisi gibi.
     // =========================================================================
+    // 23 Ara 2026 IS KURALI: odemesi alinmis urun iptal edilemez (para ciroda kaybolurdu).
+    final odenmisKalemEngel = OdenmisIptalKurali.kalemEngeli(item);
+    if (odenmisKalemEngel != null) {
+      await _odenmisIptalUyarisi(odenmisKalemEngel);
+      return;
+    }
     final gid = (item['combo_group_id'] ?? '').toString().trim();
     var iptalKalemleri = <Map<String, dynamic>>[item];
     if (gid.isNotEmpty) {
@@ -3407,6 +3414,12 @@ class _AddItemModalState extends State<AddItemModal> {
               (e['status'] ?? 'active').toString() != 'cancelled')
           .toList();
       if (iptalKalemleri.isEmpty) iptalKalemleri = [item];
+      // 23 Ara 2026: paketin odemesi alinmis uyesi varsa paket iptal EDILMEZ (yarim paket iptali olusmasin)
+      final odenmisUye = iptalKalemleri.where(OdenmisIptalKurali.odenmisMi).toList();
+      if (odenmisUye.isNotEmpty) {
+        await _odenmisIptalUyarisi(OdenmisIptalKurali.kalemMetni(OdenmisIptalKurali.odenenTutar(odenmisUye)));
+        return;
+      }
       if (iptalKalemleri.length > 1) {
         final paketAdi = (item['combo_group_name'] ?? item['product_name'] ?? 'Combo')
             .toString();
@@ -4644,6 +4657,35 @@ class _AddItemModalState extends State<AddItemModal> {
     }
   }
 
+  /// 23 Ara 2026: "odemesi alinmis — iptal edilemez" uyarisi (tutar + ne yapilacagi; metin OdenmisIptalKurali'ndan
+  /// ya da sunucudan gelir, duz metin olarak basilir).
+  Future<void> _odenmisIptalUyarisi(String metin) async {
+    if (!mounted) return;
+    await _posDialog<void>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(_St.yaricap)),
+        title: Row(children: [
+          Icon(Icons.payments_rounded, color: Colors.orange[800]),
+          const SizedBox(width: 8),
+          const Expanded(child: Text('Ödeme Alınmış — İptal Edilemez', style: TextStyle(fontSize: _St.yaziM))),
+        ]),
+        content: SizedBox(width: 460, child: Text(metin, style: const TextStyle(fontSize: _St.yaziM))),
+        actionsAlignment: MainAxisAlignment.center,
+        actionsPadding: const EdgeInsets.fromLTRB(16, 0, 16, 16),
+        actions: [
+          SizedBox(
+            width: 180, height: 52,
+            child: ElevatedButton(
+              onPressed: () => Navigator.pop(ctx),
+              child: const Text('Tamam', style: TextStyle(fontSize: _St.yaziM, fontWeight: FontWeight.bold)),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
   /// Adisyon iptal
   Future<void> _voidTicket() async {
     await _okutmaKuyrugunuBekle(); // 1.7.13: okutulan urunler yazilmadan baslamasin (kuyruk bossa aninda gecer)
@@ -4651,6 +4693,13 @@ class _AddItemModalState extends State<AddItemModal> {
     if (widget.quickSale) { // 1.7.13: hizli satis adisyonu baska kasaya alindiysa bu kasadan islem YOK (normal masada akis ayni)
       await _loadTicketItems();
       if (!mounted || _sahiplikKapaniyor) return;
+    }
+    // 23 Ara 2026 IS KURALI: odemesi alinmis kalemi olan adisyon iptal edilemez — sebep sormadan once soylenir.
+    // (Ekrandaki kalemlerden; cevrimdisinda yerel kayit, cevrimicinde sunucu ayrica denetler.)
+    final odenmisEngel = OdenmisIptalKurali.adisyonEngeli(_ticketItems);
+    if (odenmisEngel != null) {
+      await _odenmisIptalUyarisi(odenmisEngel);
+      return;
     }
     // Sebep seçtir — admin panelinde tanimlanan iptal sebepleri (panel_pos_cancel_reasons).
     // Ürün iptali pattern'i ile ayni davranis (line 759 _cancelSelectedItem)
@@ -4773,6 +4822,12 @@ class _AddItemModalState extends State<AddItemModal> {
       );
       // 1.7.15: sunucu reddi (or. adisyon baska kasada kapanmis) "iptal edildi" diye gosterilmesin.
       if (iptalSonuc['success'] != true) {
+        if (iptalSonuc['kilit'] == OdenmisIptalKurali.kilit && iptalSonuc['error'] != null) {
+          // 23 Ara 2026: odenmis kalem kilidi (sunucu ya da yerel kural) — kasiyer ne yapacagini okuyabilsin
+          await _loadTicketItems();
+          await _odenmisIptalUyarisi(iptalSonuc['error'].toString());
+          return;
+        }
         _showError('Adisyon iptal edilemedi: ${iptalSonuc['error'] ?? 'bilinmeyen hata'}');
         await _loadTicketItems();
         return;

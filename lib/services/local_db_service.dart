@@ -3218,6 +3218,32 @@ class LocalDbService {
     );
   }
 
+  /// 23 Ara 2026: cevrimdisi yapilan adisyon iptalini sunucu REDDETTI (odemesi alinmis kalem var) -> yerel iptal geri
+  /// alinir: adisyon yeniden 'open', masa dolu. Ayni masada bu arada BASKA acik yerel adisyon varsa dokunulmaz
+  /// (sunucu o adisyonu eskisine baglar; iki acik yerel adisyon olusmasin). Geri alindiysa true.
+  Future<bool> iptaliGeriAl(int localTicketId) async {
+    final db = await database;
+    final t = await db.query('local_tickets',
+        columns: ['table_id', 'status'], where: 'local_id = ?', whereArgs: [localTicketId], limit: 1);
+    if (t.isEmpty || t.first['status'] != 'voided') return false;
+    final tableId = t.first['table_id'];
+    if (tableId != null) {
+      final baska = await db.query('local_tickets',
+          columns: ['local_id'],
+          where: "table_id = ? AND status = 'open' AND local_id != ?",
+          whereArgs: [tableId, localTicketId], limit: 1);
+      if (baska.isNotEmpty) return false;
+    }
+    final n = await db.update('local_tickets', {'status': 'open', 'closed_at': null},
+        where: "local_id = ? AND status = 'voided'", whereArgs: [localTicketId]);
+    if (n == 0) return false;
+    if (tableId != null) {
+      await db.update('cached_tables', {'status': 'occupied'}, where: 'id = ?', whereArgs: [tableId]);
+    }
+    print('[LocalDb] Adisyon iptali geri alindi (sunucu reddi): local=$localTicketId masa=$tableId');
+    return true;
+  }
+
   // Server ticket offline aksiyon — lokal cache yokken close/void/cancel_item gibi
   // sync_queue'ya direkt server_id ile koy. sync_service realTicketId olarak kullanir.
   // Idempotent — ayni server_id + ayni action + status='pending' varsa eklemez.

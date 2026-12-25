@@ -7,6 +7,7 @@ import 'package:dio/dio.dart';
 import 'package:dio/io.dart';
 import 'package:flutter/foundation.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+import 'ek_yazici.dart';
 import 'local_db_service.dart';
 import 'saatli_fiyat.dart';
 import 'kuyruk_hata_sinifi.dart'; // 13 Ara 2026: suruyorUrunKaydiSayaci
@@ -3354,6 +3355,20 @@ class ApiService {
     // korunur, yoksa sessiz fis kaybi olur (6 Tem 2026 offline fix Adim 4).
     final List<Map<String, dynamic>> unassignedItems = [];
     final Map<String, Map<String, dynamic>> printerGroups = {};
+    // 25 Ara 2026: ek yazicilar. Hata -> bos harita -> yalniz birinci yazici (bugunku davranis).
+    Map<int, List<int>> ekIdler = const {};
+    final Map<int, Map<String, dynamic>> ekYazicilar = {};
+    try {
+      ekIdler = await _localDb.ekYaziciIdleri(unprinted.map((i) => i['product_id']).whereType<int>());
+      if (ekIdler.isNotEmpty) {
+        for (final y in await _localDb.getCachedPrinters()) {
+          ekYazicilar[y['id'] as int] = y;
+        }
+      }
+    } catch (e) {
+      ekIdler = const {};
+      print('[API] cevrimdisi ek yazicilar atlandi: $e');
+    }
     for (final item in unprinted) {
       final skipPos = item['skip_pos_print'];
       if (skipPos == true || skipPos == 1) continue; // (a) sessizce atla
@@ -3398,6 +3413,26 @@ class ApiService {
         };
       }
       (printerGroups[groupKey]!['items'] as List).add(item);
+      final ekler = ekIdler[item['product_id']];
+      // Birinci yazicinin IP'si cozulemediyse fis varsayilan yaziciya duser (eski davranis); ek eklenmez, ayni yaziciya iki kez gidebilirdi.
+      if (ekler != null && (printerGroups[groupKey]!['printer_ip'] ?? '').toString().trim().isNotEmpty) {
+        final b = printerGroups[groupKey]!;
+        for (final y in EkYazici.hedefler(
+            birinciId: printerId,
+            birinci: {'ip_address': b['printer_ip'], 'port': b['printer_port']},
+            ekler: ekler,
+            yazicilar: ekYazicilar)) {
+          final g = printerGroups.putIfAbsent(y['id'].toString(), () => {
+                'printer_id': y['id'],
+                'printer_name': y['name'] ?? 'Varsayilan',
+                'printer_ip': y['ip_address'],
+                'printer_port': int.tryParse((y['port'] ?? '').toString()) ?? 9100,
+                'items': <Map<String, dynamic>>[],
+                'type': 'kitchen',
+              });
+          (g['items'] as List).add(item);
+        }
+      }
     }
 
     // Ozet fis yazicisi (varsa, tum unprinted itemlari icerir)

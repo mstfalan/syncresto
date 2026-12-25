@@ -4,6 +4,7 @@ import 'package:crypto/crypto.dart';
 import 'package:path/path.dart';
 import 'package:path_provider/path_provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+import 'ek_yazici.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 import 'package:uuid/uuid.dart';
 import 'ayna_printed.dart'; // 21 Eki 2026: ayna printed birlestirme kurali
@@ -202,6 +203,41 @@ class LocalDbService {
   }
 
   /// Sunucu adisyonundaki yuzde indirim ORANI (discount_breakdown.manual_percent). Map ya da JSON metin; yoksa null.
+  /// v28 gecisi (25 Ara 2026) — BIR URUNE BIRDEN FAZLA YAZICI: ek yazici idleri (JSON metin, NULL = ek yok).
+  /// v23 ile ayni desen: idempotent, kolon dogrulanir; eklenemezse firlatir -> surum 27'de kalir.
+  static Future<void> migrasyonV28(DatabaseExecutor db) async {
+    try {
+      await db.execute('ALTER TABLE cached_products ADD COLUMN extra_printer_ids TEXT');
+    } catch (e) {
+      print('[LocalDb] v28 adim zaten var: $e');
+    }
+    final bilgi = await db.rawQuery('PRAGMA table_info(cached_products)');
+    if (!bilgi.any((k) => (k['name'] ?? '').toString() == 'extra_printer_ids')) {
+      throw StateError('v28: cached_products.extra_printer_ids eklenemedi (surum 27 korunuyor)');
+    }
+    print('[LocalDb] v28 cached_products.extra_printer_ids eklendi');
+  }
+
+  /// Urunlerin ek yazicilari (urun id -> yazici idleri). AYRI sorgu: hata olursa bos doner, fis birinci yazicidan cikar.
+  Future<Map<int, List<int>>> ekYaziciIdleri(Iterable<int> urunIdleri) async {
+    final sonuc = <int, List<int>>{};
+    try {
+      final ids = urunIdleri.toSet().toList();
+      if (ids.isEmpty) return sonuc;
+      final db = await database;
+      final r = await db.rawQuery(
+          'SELECT id, extra_printer_ids FROM cached_products WHERE extra_printer_ids IS NOT NULL AND id IN (${ids.join(',')})');
+      for (final s in r) {
+        final l = EkYazici.idler(s['extra_printer_ids']);
+        if (l.isNotEmpty) sonuc[s['id'] as int] = l;
+      }
+    } catch (e) {
+      print('[LocalDb] ek yazicilar okunamadi (yalniz birinci yazici): $e');
+      return <int, List<int>>{};
+    }
+    return sonuc;
+  }
+
   static double? indirimOrani(dynamic breakdown) {
     try {
       dynamic b = breakdown;
@@ -343,7 +379,7 @@ class LocalDbService {
   Future<Database> _openDb(String path) async {
     return await openDatabase(
       path,
-      version: 27, // v27 (21 Ara 2026): local_ticket_items.paid_discount (parcali odemede kalemin aldigi indirim payi; cevrimdisi Kalan/Ode ve Kapat dogru kalsin). v26 (POS 1.7.13): zayi (ikram_type, discount_percent, cached_zayi_reasons). v25 (POS 1.7.13): tarti/barkod kolonlari + cached_settings. v24 (28 Eki 2026): local_ticket_items.split_parent_id/split_seq/split_parts (kalem bolme). v23 (12 Eki 2026): cached_products.hide_on_summary_receipt (salon ozet fisi). v22 (19 Eyl 2026): cached_products.skip_pos_print (cevrimdisi mutfak fisi online kolla parite)
+      version: 28, // v28 (25 Ara 2026): cached_products.extra_printer_ids (cevrimdisi fis ek yazicilardan da ciksin). v27 (21 Ara 2026): local_ticket_items.paid_discount (parcali odemede kalemin aldigi indirim payi; cevrimdisi Kalan/Ode ve Kapat dogru kalsin). v26 (POS 1.7.13): zayi (ikram_type, discount_percent, cached_zayi_reasons). v25 (POS 1.7.13): tarti/barkod kolonlari + cached_settings. v24 (28 Eki 2026): local_ticket_items.split_parent_id/split_seq/split_parts (kalem bolme). v23 (12 Eki 2026): cached_products.hide_on_summary_receipt (salon ozet fisi). v22 (19 Eyl 2026): cached_products.skip_pos_print (cevrimdisi mutfak fisi online kolla parite)
       onCreate: _onCreate,
       onUpgrade: _onUpgrade,
       // Sahada: sync_service + print_queue_service + tables_screen aynı anda
@@ -931,6 +967,7 @@ class LocalDbService {
     // v26: zayi sebepleri + kolonlar (yeni kurulumda da ayni goc fonksiyonu; tablolar yukarida olusturuldu)
     await migrasyonV26(db);
     await migrasyonV27(db); // v27: parcali odemede indirim payi
+    await migrasyonV28(db); // v28: ek yazicilar
 
     // İndeksler
     await db.execute('CREATE INDEX idx_products_category ON cached_products(category_id)');
@@ -1306,6 +1343,10 @@ class LocalDbService {
     if (oldVersion < 27) {
       await migrasyonV27(db);
     }
+    // v28 (25 Ara 2026): bir urune birden fazla yazici.
+    if (oldVersion < 28) {
+      await migrasyonV28(db);
+    }
 
     // v11 (7 Tem 2026): offline-parity — masa detayi + masa takip ekrani canliyla birebir olsun.
     // local_tickets: garson/salon adi. local_ticket_items: ekleyen/teslim eden garson, porsiyon,
@@ -1475,6 +1516,7 @@ class LocalDbService {
               ? prod['ingredients']
               : (prod['ingredients'] != null ? jsonEncode(prod['ingredients']) : null),
           'printer_id': prod['printer_id'], // v8: offline mutfak fisi icin
+          'extra_printer_ids': EkYazici.metin(prod['extra_printer_ids']), // v28: sunucu gondermezse NULL = ek yok
           // v22: urun bazli "POS'ta basma" bayragi (icecek vb.) — backend products ucu
           // COALESCE(p.skip_pos_print,false) olarak donduruyor. Yoksa 0 = bugunku davranis.
           'skip_pos_print': (prod['skip_pos_print'] == true || prod['skip_pos_print'] == 1) ? 1 : 0,
@@ -5135,9 +5177,12 @@ class LocalDbService {
     // Eski `total ?? subtotal` calismiyordu cunku SQLite DEFAULT'u 0.0 (NULL degil) -> ?? atlamiyordu.
     final openRows = await db.rawQuery('''
       SELECT t.table_id AS table_id, t.opened_by_device AS opened_by_device, t.waiter_name AS waiter_name,
-             COALESCE(NULLIF(t.total,0), NULLIF(t.subtotal,0),
+             CASE WHEN EXISTS (SELECT 1 FROM local_ticket_items z WHERE z.local_ticket_id = t.local_id AND COALESCE(z.status, '') != 'cancelled')
+                   AND NOT EXISTS (SELECT 1 FROM local_ticket_items z WHERE z.local_ticket_id = t.local_id AND COALESCE(z.status, '') != 'cancelled' AND COALESCE(z.is_ikram, 0) != 1)
+                  THEN 0 -- 25 Ara 2026: butun urunler ikram/zayi ise masa kartinda eski tutar gorunmesin
+                  ELSE COALESCE(NULLIF(t.total,0), NULLIF(t.subtotal,0),
                (SELECT SUM(i.unit_price * i.quantity) FROM local_ticket_items i
-                 WHERE i.local_ticket_id = t.local_id AND i.status != 'cancelled'), 0) AS eff_total
+                 WHERE i.local_ticket_id = t.local_id AND i.status != 'cancelled'), 0) END AS eff_total
         FROM local_tickets t
        WHERE t.status = 'open' AND COALESCE(t.lan_origin,'self') = 'self'
     ''');

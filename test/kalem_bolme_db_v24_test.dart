@@ -121,7 +121,7 @@ void main() {
 
     test('_onUpgrade v24 adımı + sürüm 24 + CREATE TABLE kolonları', () {
       expect(db.contains('if (oldVersion < 24) {\n      await migrasyonV24(db);'), isTrue);
-      expect(db.contains('version: 27,'), isTrue); // v27 (21 Ara 2026) ile guncellendi
+      expect(db.contains('version: 28,'), isTrue); // v27 (21 Ara 2026) ile guncellendi
       expect(
           db.contains('split_parent_id INTEGER,\n        split_seq INTEGER,\n        split_parts INTEGER,'),
           isTrue);

@@ -230,7 +230,12 @@ class _TartiPenceresiState extends State<_TartiPenceresi> {
                 ),
                 IconButton(icon: const Icon(Icons.close), onPressed: () => _kapat(null)),
               ]),
-              Text('1 $_ana = ₺${TartiKurallari.tl(_baz)}', style: TextStyle(fontSize: 13, color: Colors.grey[600])),
+              Text.rich(TextSpan(style: TextStyle(fontSize: 13, color: Colors.grey[600]), children: [
+                TextSpan(text: '1 $_ana = '),
+                if (u['flash_aktif'] == true)
+                  TextSpan(text: '₺${TartiKurallari.tl(TartiKurallari.sayi(u['flash_original_price']))} ', style: const TextStyle(decoration: TextDecoration.lineThrough)),
+                TextSpan(text: '₺${TartiKurallari.tl(_baz)}'),
+              ])),
               const SizedBox(height: 14),
               Container(
                 padding: const EdgeInsets.symmetric(vertical: 18, horizontal: 12),

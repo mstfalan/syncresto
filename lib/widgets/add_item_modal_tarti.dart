@@ -81,7 +81,8 @@ extension _TartiBarkod on _AddItemModalState {
 
   // ---------- urun karti ----------
   String _fiyatEtiketi(Map<String, dynamic> product) {
-    final ham = '${(product['restaurant_price'] != null && product['restaurant_price'] != 0) ? product['restaurant_price'] : product['price'] ?? 0} TL';
+    final ham = product['flash_aktif'] == true ? '${VaryantFiyati.metin(_restaurantBasePrice(product))} TL'
+        : '${(product['restaurant_price'] != null && product['restaurant_price'] != 0) ? product['restaurant_price'] : product['price'] ?? 0} TL';
     if (!TartiKurallari.gerekli(product)) return ham; // tartisiz: 1.7.12 ile AYNI metin
     final birim = (product['weigh_unit_name'] ?? '').toString();
     return birim.isEmpty ? ham : '$ham/$birim';
@@ -232,6 +233,11 @@ extension _TartiBarkod on _AddItemModalState {
       eklenmedi();
       return;
     }
+    await _fiyatlariGuncelle(); // indirimli saat tam bu an bitmis olabilir: etiket/varyant barkodu guncel fiyatla eklensin
+    if (!mounted || widget.ticketId != ticketIdAninda || _sahiplikKapaniyor) {
+      eklenmedi();
+      return;
+    }
     final r = BarkodCozucu.coz(kod, _products, _terazi);
     switch (r.tip) {
       case BarkodTip.yok:
@@ -273,7 +279,7 @@ extension _TartiBarkod on _AddItemModalState {
     final basePrice = _restaurantBasePrice(product);
     final mod = _variantModifier(variant);
     final vname = variant['name']?.toString() ?? '';
-    final label = mod != 0 ? '$vname (${mod > 0 ? '+' : ''}${mod.toStringAsFixed(0)}TL)' : vname;
+    final label = mod != 0 ? '$vname (${mod > 0 ? '+' : ''}${VaryantFiyati.metin(mod)}TL)' : vname;
     await _addProductWithPrice(product, '$productName ($label)', basePrice + mod, variantNote: label);
   }
 
@@ -305,6 +311,7 @@ extension _TartiBarkod on _AddItemModalState {
       _okutmaEkle(s.baskaKod!); // pencere acikken baska urun okutuldu
       return;
     }
+    if (await _secimFiyatiEskidi(product)) { _barkodOdakla(); return; }
     await _tartiliEkle(product, s.miktar!, s.elle);
     _barkodOdakla();
   }

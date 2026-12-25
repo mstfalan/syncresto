@@ -8,6 +8,7 @@ import 'package:dio/io.dart';
 import 'package:flutter/foundation.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'local_db_service.dart';
+import 'saatli_fiyat.dart';
 import 'kuyruk_hata_sinifi.dart'; // 13 Ara 2026: suruyorUrunKaydiSayaci
 import 'connectivity_service.dart';
 import 'ikram_rules.dart';
@@ -490,18 +491,27 @@ class ApiService {
       try {
         final response = await _dio.get('/api/pos/products');
         await _localDb.cacheProducts(List<Map<String, dynamic>>.from(response.data));
-        return _flashUygula(response.data as List, await _bugunkuFlash(ag: true));
+        _hamUrunler = response.data as List;
+        return _flashUygula(_hamUrunler!, await _bugunkuFlash(ag: true));
       } on DioException catch (e) {
         if (kDebugMode) print('[API] Online products basarisiz: ${e.message}');
       }
     }
-    return _flashUygula(await _localDb.getCachedProducts(), await _bugunkuFlash(ag: false));
+    _hamUrunler = await _localDb.getCachedProducts();
+    return _flashUygula(_hamUrunler!, await _bugunkuFlash(ag: false));
   }
 
   // Cache-first (UI aninda yuklensin)
   Future<List<dynamic>> getCachedCategories() async => await _localDb.getCachedCategories();
-  Future<List<dynamic>> getCachedProducts() async =>
-      _flashUygula(await _localDb.getCachedProducts(), await _bugunkuFlash(ag: false));
+  Future<List<dynamic>> getCachedProducts() async {
+    _hamUrunler = await _localDb.getCachedProducts();
+    return _flashUygula(_hamUrunler!, await _bugunkuFlash(ag: false));
+  }
+
+  /// 25 Ara 2026: son okunan ASIL fiyatli liste; indirimli saat baslayinca/bitince ag ve SQLite'a gitmeden yeniden fiyatlanir.
+  List<dynamic>? _hamUrunler;
+  Future<List<dynamic>> urunleriYenidenFiyatla() async =>
+      _hamUrunler == null ? getCachedProducts() : _flashUygula(_hamUrunler!, await _bugunkuFlash(ag: false));
 
   // =============================================
   // 21 Ara 2026 FLASH KASADA ("isletmede de gecerli")
@@ -522,12 +532,17 @@ class ApiService {
   Future<Map<int, Map<String, dynamic>>> _bugunkuFlash({required bool ag}) async {
     final simdi = DateTime.now();
     if (ag && _connectivity.isOnline &&
-        (_flashSonCekim == null || simdi.difference(_flashSonCekim!).inMinutes >= 5 || _flashBellek?['tarih'] != trBugun())) {
+        (_flashSonCekim == null || simdi.difference(_flashSonCekim!).inSeconds.abs() >= 290 || _flashBellek?['tarih'] != trBugun())) {
       try {
         final r = await _dio.get('/api/pos/flash',
             options: Options(receiveTimeout: const Duration(seconds: 4), sendTimeout: const Duration(seconds: 4)));
         if (r.data is Map && r.data['success'] == true) {
-          _flashBellek = Map<String, dynamic>.from(r.data as Map);
+          final yeni = Map<String, dynamic>.from(r.data as Map);
+          // 25 Ara 2026: sunucu saatli tanimlari okuyamadiysa alan gelmez -> eldeki korunur (fiyat sessizce yukselmesin)
+          if (yeni['saatli'] is! List && _flashBellek?['saatli'] is List) yeni['saatli'] = _flashBellek!['saatli'];
+          final sm = yeni['sunucu_ms'];
+          if (sm is num) yeni['saat_farki_ms'] = sm.toInt() - DateTime.now().millisecondsSinceEpoch;
+          _flashBellek = yeni;
           _flashSonCekim = simdi;
           try { await _localDb.cacheSettings({'_pos_flash': _flashBellek}); } catch (_) {}
         }
@@ -567,22 +582,69 @@ class ApiService {
     return false;
   }
 
-  List<dynamic> _flashUygula(List<dynamic> urunler, Map<int, Map<String, dynamic>> flash) {
-    if (flash.isEmpty) return urunler;
+  // 25 Ara 2026 INDIRIMLI SAATLER URUN FIYATINDA (saatli_fiyat.dart). Saat, sunucu saatine gore duzeltilir (kasa bilgisayarinin
+  // saati yanlis olabilir). Tanimlar cevrimdisi da gecerli: aralik ve tarih kasada denetlenir.
+  static List<Map> _saatliGecerli() {
+    final fark = _flashBellek?['saat_farki_ms'];
+    return SaatliFiyat.gecerli(_flashBellek?['saatli'],
+        saat().add(Duration(milliseconds: fark is num ? fark.toInt() : 0)));
+  }
+
+  /// Yalniz testte degistirilir (indirimli saatin bitisi acik ekranda denenir).
+  static DateTime Function() saat = DateTime.now;
+  static void testKampanyaBellegi(Map<String, dynamic>? b) => _flashBellek = b;
+  static List<dynamic> testFiyatla(List<dynamic> u) => fiyatla(u, const {}, _saatliGecerli());
+
+  /// Su anki kampanya fiyatlarinin imzasi (flash gunu + gecerli indirimli saatler). Degisirse urunler yeniden okunur.
+  /// Isletme degisince (setup) eski isletmenin kampanya tanimlari yenisinin urunlerine UYGULANMASIN.
+  static void kampanyaBelleginiSifirla() { _flashBellek = null; _flashSonCekim = null; _kampanyaOnbellek = const []; }
+
+  /// Urun fiyatina islenen indirimli saat kampanyasi mi (cevrimdisi indirim penceresinde ikinci kez sunulmasin).
+  static bool saatliKampanyaMi(dynamic id) {
+    final l = _flashBellek?['saatli'];
+    return l is List && l.whereType<Map>().any((k) => '${k['id']}' == '$id');
+  }
+
+  /// Duzenlenen kalemin KENDI fiyat kuraliyla urun (SaatliFiyat.kalemUrunu). Eksi varyantli urun kampanya fiyati hic almaz.
+  static Map<String, dynamic> kalemUrunu(Map urun, double kalemBazi) => eksiVaryantliMi(urun)
+      ? Map<String, dynamic>.from(urun)
+      : SaatliFiyat.kalemUrunu(urun, kalemBazi, _flashBellek?['saatli'], _flashBellek?['urunler']);
+
+  static String fiyatImzasi() {
+    final f = _flashBellek;
+    final flash = (f != null && f['tarih'] == trBugun() && f['urunler'] is List)
+        ? (f['urunler'] as List).whereType<Map>().map((u) => '${u['product_id']}:${u['flash_price']}:${u['varyant']}').join(',') : '';
+    return '$flash#${SaatliFiyat.imza(_saatliGecerli())}';
+  }
+
+  /// Acik satis ekrani icin: kampanya tanimlarini sunucudan tazeler (5 dk'da birden sik istek atmaz).
+  Future<void> kampanyaFiyatlariniTazele() async => _bugunkuFlash(ag: true);
+
+  List<dynamic> _flashUygula(List<dynamic> urunler, Map<int, Map<String, dynamic>> flash) => fiyatla(urunler, flash, _saatliGecerli());
+
+  /// Saf hesap (test edilebilir): flash + su an gecerli indirimli saatler urun kopyalarina islenir.
+  static List<dynamic> fiyatla(List<dynamic> urunler, Map<int, Map<String, dynamic>> flash, List<Map> saatli) {
+    if (flash.isEmpty && saatli.isEmpty) return urunler;
     return urunler.map((p) {
       if (p is! Map) return p;
-      final f = flash[int.tryParse('${p['id']}')];
-      if (f == null) return p;
       final tarti = p['is_weighable'] == true || p['is_weighable'] == 1;
-      if (tarti) return p;
-      if (eksiVaryantliMi(p)) return p; // Fable 7 B-O6: flash baz - eksi varyant farki eksi/0 fiyat uretmesin
-      final m = Map<String, dynamic>.from(p);
-      final rp = double.tryParse('${p['restaurant_price']}');
-      m['flash_original_price'] = (rp != null && rp != 0) ? rp : double.tryParse('${p['price']}');
-      m['restaurant_price'] = double.tryParse('${f['flash_price']}');
-      m['flash_aktif'] = true;
-      m['flash_yuzde'] = f['discount_percent'];
-      return m;
+      Map<String, dynamic>? f = flash[int.tryParse('${p['id']}')];
+      final k = saatli.isEmpty ? null : SaatliFiyat.urunIcin(saatli, p);
+      if (k != null) {
+        final r = double.tryParse('${p['restaurant_price']}');
+        final taban = (r != null && r != 0) ? r : (double.tryParse('${p['price']}') ?? 0);
+        final sf = SaatliFiyat.fiyat(taban, k);
+        final ff = (f == null || tarti) ? null : double.tryParse('${f['flash_price']}'); // tartilida flash yok, indirimli saat gecerli
+        // ikisi birden varsa ucuz olan (toplanmaz)
+        if (sf > 0 && sf < taban && (ff == null || sf < ff || (sf == ff && k['varyant'] == true && f?['varyant'] != true))) {
+          f = {'flash_price': sf, 'discount_percent': k['yuzde'], 'saatli': true, 'varyant': k['varyant'] == true};
+        }
+      }
+      if (f == null) return p;
+      if (tarti && f['saatli'] != true) return p; // tartili urunde yalniz indirimli saat: kg fiyati duser (sunucu ayni hesabi yapar)
+      if (!tarti && eksiVaryantliMi(p)) return p; // Fable 7 B-O6: flash baz - eksi varyant farki eksi/0 fiyat uretmesin
+      final yf = double.tryParse('${f['flash_price']}');
+      return yf == null ? p : SaatliFiyat.uygula(p, yf, f['discount_percent'], varyant: f['varyant'] == true, saatli: f['saatli'] == true);
     }).toList();
   }
 

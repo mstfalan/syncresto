@@ -84,6 +84,7 @@ class _SetupScreenState extends State<SetupScreen> {
         if (prevHash != null && prevHash != newHash) {
           print('[Setup] Tenant degisti (hash farkli) -> eski bayinin TUM verisi temizleniyor');
           try { await LocalDbService().clearAllTenantData(); } catch (e) { print('[Setup] SQLite temizleme hatasi: $e'); }
+          ApiService.kampanyaBelleginiSifirla();
           try { await ImageCacheService().clearCache(); } catch (e) { print('[Setup] Gorsel cache temizleme hatasi: $e'); }
           try { await widget.storageService.clearWaiterSession(); } catch (_) {}
           try { await widget.storageService.clearLanTenantSecret(); } catch (_) {} // eski restoran secret'i sizmasin

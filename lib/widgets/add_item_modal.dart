@@ -9,6 +9,7 @@ import 'package:flutter/services.dart'; // 1.7.13: barkod okuyucu tus yakalama
 import 'package:provider/provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import '../services/api_service.dart';
+import 'varyant_fiyati.dart';
 import '../services/indirim_yetkisi.dart';
 import '../services/parcali_indirim.dart';
 import '../services/toplu_bolme.dart';
@@ -239,6 +240,11 @@ class _AddItemModalState extends State<AddItemModal> {
     return t;
   }
 
+  /// 25 Ara 2026: duzenlenen kalem EKLENDIGI andaki fiyat kuraliyla kalir (indirimli saat bittikten/basladiktan sonra varyant
+  /// degisince fiyat oynamasin): urun, o kuralin bazi ve varyant farklariyla doner.
+  Map<String, dynamic> _kalemUrunu(Map<String, dynamic> product, Map kalem) => ApiService.kalemUrunu(product,
+      _safeDouble(kalem['unit_price']) - _sumExtrasPrices(kalem['extras']) - _sumExtraPriceTokens(kalem['notes']?.toString() ?? ''));
+
   bool _hasPermission(String permission) {
     if (!widget.apiService.isOnline) {
       // 8 Tem 2026: 'print_receipt' EKLENDI. Offline'da mutfak yazicisi TCP ile dogrudan basar
@@ -463,10 +469,51 @@ class _AddItemModalState extends State<AddItemModal> {
     return raw is Map && raw['edit_layout'] == true;
   }
 
+  // 25 Ara 2026 INDIRIMLI SAATLER / FLASH: ekran acikken saat baslar/biterse urun fiyatlari kendiliginden degisir.
+  Timer? _fiyatSaati;
+  int _fiyatTik = 0;
+  String _fiyatImzasi = '';
+  Future<void>? _fiyatYenileniyor;
+
+  void _fiyatSaatiBaslat() {
+    _fiyatSaati = Timer.periodic(const Duration(seconds: 10), (_) async {
+      if (++_fiyatTik % 30 == 0) await widget.apiService.kampanyaFiyatlariniTazele(); // 5 dk'da bir panel degisikligi
+      await _fiyatlariGuncelle();
+    });
+  }
+
+  /// Gecerli kampanya degistiyse urunleri (asil fiyat onbelleginden) yeniden fiyatlar; degismediyse hicbir sey yapmaz.
+  Future<void> _fiyatlariGuncelle() {
+    if (!mounted || _products.isEmpty || ApiService.fiyatImzasi() == _fiyatImzasi) return Future.value();
+    return _fiyatYenileniyor ??= () async {
+      try {
+        final imza = ApiService.fiyatImzasi();
+        final u = await widget.apiService.urunleriYenidenFiyatla();
+        if (mounted && u.isNotEmpty) { _products = u; _fiyatImzasi = imza; _filterProducts(); }
+      } catch (_) {} finally { _fiyatYenileniyor = null; }
+    }();
+  }
+
+  /// Varyant/combo/tarti penceresi ACIKKEN indirimli saat basladi/bittiyse pencere eski fiyatlidir: eski fiyatla EKLENMEZ, yeniden sectirilir.
+  Future<bool> _secimFiyatiEskidi(Map<String, dynamic> product) async {
+    await _fiyatlariGuncelle();
+    if (!mounted) return true;
+    final id = _safeInt(product['id']);
+    final guncel = _products.where((p) => _safeInt(p['id']) == id).firstOrNull;
+    if (guncel == null ||
+        ((guncel['flash_aktif'] == true) == (product['flash_aktif'] == true) && '${guncel['flash_yuzde']}' == '${product['flash_yuzde']}' &&
+            (guncel['flash_aktif'] != true || (guncel['asil_variants'] != null) == (product['asil_variants'] != null)))) {
+      return false;
+    }
+    _showError('İndirimli fiyat değişti, ürünü güncel fiyatla yeniden seçin');
+    return true;
+  }
+
   @override
   void initState() {
     super.initState();
     _tartiBaslat();
+    _fiyatSaatiBaslat();
     _init();
   }
 
@@ -502,6 +549,7 @@ class _AddItemModalState extends State<AddItemModal> {
   @override
   void dispose() {
     _tartiKapat();
+    _fiyatSaati?.cancel();
     _surukleme.durdur(); // 13 Ara 2026: oto kaydirma zamanlayicisi acik kalmasin
     _searchController.dispose();
     super.dispose();
@@ -518,6 +566,7 @@ class _AddItemModalState extends State<AddItemModal> {
         setState(() {
           _categories = cachedCats;
           _products = cachedProds;
+          _fiyatImzasi = ApiService.fiyatImzasi();
           _filteredProducts = cachedProds;
           _isLoading = false;
         });
@@ -532,7 +581,7 @@ class _AddItemModalState extends State<AddItemModal> {
         // Taze veri (combo_* dahil güncel) gelince _products'i tazele + AKTIF FILTREYI KORU.
         // Eski: _filteredProducts=prods -> filtre kaybolur + combo kural degisikligi ekranda ESKI
         // kalabilirdi. _filterProducts kendi setState'i ile kategori/arama uygular -> taze combo yansir.
-        if (mounted && prods.isNotEmpty) { _products = prods; _filterProducts(); }
+        if (mounted && prods.isNotEmpty) { _products = prods; _fiyatImzasi = ApiService.fiyatImzasi(); _filterProducts(); }
       }).catchError((_) {});
     } catch (e) {
       // Cache de yoksa API'den dene
@@ -540,7 +589,7 @@ class _AddItemModalState extends State<AddItemModal> {
         final categories = await widget.apiService.getCategories();
         final products = await widget.apiService.getProducts();
         if (!mounted) return;
-        setState(() { _categories = categories; _products = products; _filteredProducts = products; });
+        setState(() { _categories = categories; _products = products; _filteredProducts = products; _fiyatImzasi = ApiService.fiyatImzasi(); });
         await _loadTicketItems();
       } catch (e2) {
         if (mounted) _showError('Veri yuklenemedi: $e2');
@@ -622,6 +671,8 @@ class _AddItemModalState extends State<AddItemModal> {
     // GUNCEL kopya: kart eski render edilmis olabilir; _products taze combo_* tasir (arka plan sync).
     // Tiklama aninda id ile en guncel urunu al -> combo kurali GUNCEL uygulanir (eski kural kalmaz).
     final pid = _safeInt(product['id']);
+    await _fiyatlariGuncelle(); // 25 Ara 2026: indirimli saat tam bu an baslamis/bitmis olabilir (kart eski fiyatli)
+    if (!mounted) return;
     if (pid != null) {
       final fresh = _products.where((p) => _safeInt(p['id']) == pid).firstOrNull;
       if (fresh != null) product = fresh;
@@ -1026,6 +1077,10 @@ class _AddItemModalState extends State<AddItemModal> {
 
   Future<void> _openMultiVariantDialog(Map<String, dynamic> product, List variants,
       {Map<String, dynamic>? guncellenecekKalem}) async {
+    if (guncellenecekKalem != null) {
+      product = _kalemUrunu(product, guncellenecekKalem);
+      if (product['variants'] is List) variants = product['variants'] as List;
+    }
     final basePrice = _restaurantBasePrice(product);
     final productName = product['name']?.toString() ?? '';
     final zorunlu = _posVaryantZorunlu(product);
@@ -1084,6 +1139,7 @@ class _AddItemModalState extends State<AddItemModal> {
               // web sitesinde de yanlis anlasiliyor") — bu kutucuk ANA URUNUN KENDISI;
               // varyantsiz, ana fiyattan. Sabit "1 Porsiyon" yerine urun adi yazilir.
             _variantOptionTile(
+              eski: VaryantFiyati.eskiFiyat(product),
               label: productName,
               price: basePrice,
               selected: secili.isEmpty,
@@ -1099,6 +1155,7 @@ class _AddItemModalState extends State<AddItemModal> {
           final vname = v['name']?.toString() ?? '';
           final isSecili = secili.any((x) => x['id'] == v['id'] && x['name'] == v['name']);
           return _variantOptionTile(
+            eski: VaryantFiyati.eskiFiyat(product, varyant: v as Map, fark: mod),
             label: vname,
             price: basePrice + mod,
             modifier: mod,
@@ -1214,6 +1271,7 @@ class _AddItemModalState extends State<AddItemModal> {
         .map((v) => {'name': v['name']?.toString() ?? '', 'price': _variantModifier(v)})
         .toList();
     final _not = notCtrl.text.trim();
+    if (await _secimFiyatiEskidi(product)) return;
     await _addProductWithPrice(product, productName, basePrice + toplamFark,
         extras: extras, variantNote: _not.isEmpty ? null : _not);
   }
@@ -1276,6 +1334,10 @@ class _AddItemModalState extends State<AddItemModal> {
   ///   'icerik'  -> SADECE ekle/cikar (varyantlar ayri ekranda)
   Future<void> _openIcerikVaryantDialog(Map<String, dynamic> product, List variants,
       {String mod = 'hepsi', Map<String, dynamic>? guncellenecekKalem}) async {
+    if (guncellenecekKalem != null) {
+      product = _kalemUrunu(product, guncellenecekKalem);
+      if (product['variants'] is List) variants = product['variants'] as List;
+    }
     final basePrice = _restaurantBasePrice(product);
     final productName = product['name']?.toString() ?? '';
     final _icerikGoster = mod == 'hepsi' || mod == 'icerik';
@@ -1448,6 +1510,7 @@ class _AddItemModalState extends State<AddItemModal> {
             final secili = (secVaryant[grupAdi] ?? []).any((x) => x['id'] == v['id']);
             final mod = _variantModifier(v);
             return _variantOptionTile(
+              eski: VaryantFiyati.eskiFiyat(product, varyant: v as Map, fark: mod),
               label: v['name']?.toString() ?? '',
               price: basePrice + mod,
               modifier: mod,
@@ -1489,6 +1552,7 @@ class _AddItemModalState extends State<AddItemModal> {
             final secili = (secVaryant[''] ?? []).any((x) => x['id'] == v['id']);
             final mod = _variantModifier(v);
             return _variantOptionTile(
+              eski: VaryantFiyati.eskiFiyat(product, varyant: v as Map, fark: mod),
               label: v['name']?.toString() ?? '',
               price: basePrice + mod,
               modifier: mod,
@@ -1786,6 +1850,7 @@ class _AddItemModalState extends State<AddItemModal> {
       }
       return;
     }
+    if (await _secimFiyatiEskidi(product)) return;
     await _addProductWithPrice(product, productName, toplam,
         extras: extras, variantNote: _not2.isEmpty ? null : _not2);
   }
@@ -2131,6 +2196,7 @@ class _AddItemModalState extends State<AddItemModal> {
         final tiles = <Widget>[
           // 1 Agu 2026: sabit "1 Porsiyon" yerine URUN ADI (bkz. coklu ekrandaki not).
           _variantOptionTile(
+            eski: VaryantFiyati.eskiFiyat(product),
             label: productName,
             price: basePrice,
             selected: false,
@@ -2141,6 +2207,7 @@ class _AddItemModalState extends State<AddItemModal> {
             final modifier = _variantModifier(Map<String, dynamic>.from(v as Map));
             final vname = v['name']?.toString() ?? '';
             return _variantOptionTile(
+              eski: VaryantFiyati.eskiFiyat(product, varyant: v as Map, fark: modifier),
               label: vname,
               price: basePrice + modifier,
               modifier: modifier,
@@ -2154,6 +2221,7 @@ class _AddItemModalState extends State<AddItemModal> {
       },
     );
     if (result == null) return; // iptal
+    if (await _secimFiyatiEskidi(product)) return;
     final selectedVariant = result['variant'];
     if (selectedVariant == null) {
       // 1 Porsiyon (varyantsiz) secildi -> normal ekle
@@ -2163,7 +2231,7 @@ class _AddItemModalState extends State<AddItemModal> {
     final mod = _variantModifier(Map<String, dynamic>.from(selectedVariant as Map));
     final vname = selectedVariant['name']?.toString() ?? '';
     final label = mod != 0
-        ? '$vname (${mod > 0 ? '+' : ''}${mod.toStringAsFixed(0)}TL)'
+        ? '$vname (${mod > 0 ? '+' : ''}${VaryantFiyati.metin(mod)}TL)'
         : vname;
     // Varyant adi displayName'e -> _addProductWithPrice note olarak yazar (mevcut kalip)
     _addProductWithPrice(product, '$productName ($label)', basePrice + mod, variantNote: label);
@@ -2203,7 +2271,7 @@ class _AddItemModalState extends State<AddItemModal> {
       ...variants.map((v) {
         final mod = _variantModifier(Map<String, dynamic>.from(v as Map));
         final vname = v['name']?.toString() ?? '';
-        final lbl = mod > 0 ? '$vname (+${mod.toStringAsFixed(0)}TL)' : vname;
+        final lbl = mod > 0 ? '$vname (+${VaryantFiyati.metin(mod)}TL)' : vname;
         final previewPrice = mod > 0 ? mod : 0.0;
         return {'name': vname, 'price': previewPrice, 'note': lbl, 'mod': mod, 'realValue': basePrice + mod};
       }),
@@ -2287,7 +2355,7 @@ class _AddItemModalState extends State<AddItemModal> {
                           final optMod = (opt['mod'] as double?) ?? 0.0;
                           // Combo kart fiyat metni (Mustafa): +modifier -> "+₺100" goster (baz+mod DEGIL);
                           // bedava/0 -> "₺0". Gercek fiyat eklemede paket bolmesiyle yazilir.
-                          final priceLabel = optMod > 0 ? '+₺${optMod.toStringAsFixed(0)}' : '₺0';
+                          final priceLabel = optMod > 0 ? '+₺${VaryantFiyati.metin(optMod)}' : '₺0';
                           return SizedBox(
                             width: _variantTileWidth,
                             child: _variantOptionTile(
@@ -2359,6 +2427,7 @@ class _AddItemModalState extends State<AddItemModal> {
     );
 
     if (confirmed != true || picks.isEmpty) return; // iptal -> HIC kalem eklenmez
+    if (await _secimFiyatiEskidi(product)) return;
     // KRITIK (Fable C + panel/web birebir): extra modda kullanici N+G secer ama sepete SADECE N ODENEN
     // kalem eklenir; en ucuz G hediye slotu EKLENMEZ. Hediyeyi backend close calcCartCombos.giftLines ile
     // uretir (₺0 __combo_gift satir). Aksi halde backend Q=N+G gorup sets'i yanlis hesaplar (cifte-hediye).
@@ -2497,7 +2566,7 @@ class _AddItemModalState extends State<AddItemModal> {
       return;
     }
 
-    final variants = (prod['variants'] is List) ? prod['variants'] as List : const [];
+    var variants = (prod['variants'] is List) ? prod['variants'] as List : const [];
     if (variants.isEmpty) return;
 
     // 1 Agu 2026 — VARYANT BUTONU ARTIK AYNI KODDAN BESLENIYOR.
@@ -2519,7 +2588,9 @@ class _AddItemModalState extends State<AddItemModal> {
       return;
     }
 
-    final basePrice = _restaurantBasePrice(Map<String, dynamic>.from(prod));
+    final kalemUrun = _kalemUrunu(Map<String, dynamic>.from(prod), item);
+    if (kalemUrun['variants'] is List) variants = kalemUrun['variants'] as List;
+    final basePrice = _restaurantBasePrice(kalemUrun);
     final productName = prod['name']?.toString() ?? '';
     final currentNotes = item['notes']?.toString() ?? '';
 
@@ -2539,6 +2610,7 @@ class _AddItemModalState extends State<AddItemModal> {
         final tiles = <Widget>[
           // 1 Agu 2026: sabit "1 Porsiyon" yerine URUN ADI (bkz. coklu ekrandaki not).
           _variantOptionTile(
+            eski: VaryantFiyati.eskiFiyat(kalemUrun),
             label: productName,
             price: basePrice,
             selected: currentSelectedId == null,
@@ -2551,6 +2623,7 @@ class _AddItemModalState extends State<AddItemModal> {
             final variantPrice = basePrice + modifier;
             final vname = v['name']?.toString() ?? '';
             return _variantOptionTile(
+              eski: VaryantFiyati.eskiFiyat(kalemUrun, varyant: v as Map, fark: modifier),
               label: vname,
               price: variantPrice,
               modifier: modifier,
@@ -2590,7 +2663,7 @@ class _AddItemModalState extends State<AddItemModal> {
       final vname = selectedVariant['name']?.toString() ?? '';
       final mod = _variantModifier(Map<String, dynamic>.from(selectedVariant as Map));
       final label = mod != 0
-          ? '$vname (${mod > 0 ? '+' : ''}${mod.toStringAsFixed(0)}TL)'
+          ? '$vname (${mod > 0 ? '+' : ''}${VaryantFiyati.metin(mod)}TL)'
           : vname;
       newNotes = newNotes.isEmpty ? label : '$newNotes, $label';
     }
@@ -2684,10 +2757,11 @@ class _AddItemModalState extends State<AddItemModal> {
     required bool selected,
     required VoidCallback onTap,
     required Color color,
+    double? eski, // kampanyasiz fiyat (ustu cizili); yalniz goruntu
     String? priceLabel, // combo: hazir fiyat metni (or "+₺100" veya "₺0"); verilirse price yerine gecer
   }) {
     final modText = (modifier != null && modifier != 0)
-        ? ' (${modifier > 0 ? '+' : ''}${modifier.toStringAsFixed(0)} TL)'
+        ? ' (${modifier > 0 ? '+' : ''}${VaryantFiyati.metin(modifier)} TL)'
         : '';
     return SizedBox(
       width: double.infinity,
@@ -2706,8 +2780,11 @@ class _AddItemModalState extends State<AddItemModal> {
           mainAxisAlignment: MainAxisAlignment.spaceBetween,
           children: [
             Expanded(child: Text('$label$modText', overflow: TextOverflow.ellipsis)),
-            Text(priceLabel ?? '₺${price.toStringAsFixed(0)}',
-                style: const TextStyle(fontSize: _St.yaziM, fontWeight: FontWeight.bold)),
+            if (priceLabel != null)
+              Text(priceLabel, style: const TextStyle(fontSize: _St.yaziM, fontWeight: FontWeight.bold))
+            else
+              VaryantFiyati(fiyat: price, eski: eski,
+                  renk: selected ? Colors.white70 : Colors.grey[600]!, yazi: _St.yaziM, kucukYazi: _St.yaziXs),
           ],
         ),
       ),
@@ -3225,6 +3302,11 @@ class _AddItemModalState extends State<AddItemModal> {
         double base = 0;
         if (dialogProd != null) {
           base = _safeDouble(dialogProd['restaurant_price'] ?? dialogProd['price']);
+          // 25 Ara 2026: kampanya fiyatiyla kilitlenmis kalemde o baz korunur
+          if (base > 0) {
+            base = _restaurantBasePrice(ApiService.kalemUrunu(dialogProd,
+                currentUnitPrice - kalemExtras - (result['initialChipsPrice'] as double? ?? 0) - (result['initialFreeSum'] as double? ?? 0)));
+          }
         }
         if (base > 0) {
           newUnitPrice = base + kalemExtras + chipsPrice + freeSum;
@@ -5623,6 +5705,7 @@ class _AddItemModalState extends State<AddItemModal> {
       } else if (izinKampanya) {
         final simdi = DateTime.now();
         for (final k in await widget.apiService.kampanyalarOnbellekten()) {
+          if (ApiService.saatliKampanyaMi(k['id'])) continue; // 25 Ara 2026: indirimi urun fiyatinda, ikinci kez sunulmaz
           final t = _kampanyaYerel(k, simdi);
           if (t != null) kampanyalar.add({'id': k['id'], 'name': k['name'], 'type': k['campaign_type'], 'kupon': false, 'discount': t, 'uygun': true});
         }
@@ -6765,8 +6848,8 @@ class _AddItemModalState extends State<AddItemModal> {
               // 21 Ara 2026 FLASH KASADA: gunun firsat urunu -> eski fiyat ustu cizili + simsek + indirimli fiyat
               child: (!isOutOfStock && product['flash_aktif'] == true)
                   ? Row(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.center, children: [
-                      const Icon(Icons.bolt_rounded, size: 18, color: Color(0xFFF97316)),
-                      Text('${product['flash_original_price'] ?? ''} TL',
+                      Icon(product['saatli_aktif'] == true ? Icons.schedule_rounded : Icons.bolt_rounded, size: 18, color: const Color(0xFFF97316)),
+                      Text('${VaryantFiyati.metin(_safeDouble(product['flash_original_price']))} TL',
                           maxLines: 1,
                           style: TextStyle(color: Colors.grey[500], fontSize: _St.yaziS, decoration: TextDecoration.lineThrough)),
                       const SizedBox(width: 6),

@@ -29,6 +29,7 @@ import 'kitchen_print_retry_modal.dart';
 import '../services/tarti_kurallari.dart';
 import '../services/barkod_cozucu.dart';
 import '../services/barkod_tamponu.dart';
+import '../services/barkod_alan_girdisi.dart';
 import '../services/urun_arama.dart';
 import '../services/local_db_service.dart';
 import '../services/kasa_kampanya.dart';

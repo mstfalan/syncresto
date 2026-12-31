@@ -20,6 +20,13 @@ class BarkodTamponu {
     _son = 0;
   }
 
+  /// Taze (seri suren) icerigi verir ve bosaltir; eskimisse bos doner.
+  String devral(int zamanMs) {
+    final t = _t.isNotEmpty && zamanMs - _son <= seriMs ? _t.toString() : '';
+    sifirla();
+    return t;
+  }
+
   TamponSonucu karakter(String c, int zamanMs) {
     if (_t.isNotEmpty && zamanMs - _son > seriMs) _t.clear();
     if (_t.length < 512) _t.write(c);

@@ -121,6 +121,7 @@ extension _TartiBarkod on _AddItemModalState {
           border: InputBorder.none,
           contentPadding: EdgeInsets.zero,
         ),
+        onEditingComplete: () {}, // odak birakilmasin: ekran klavyesi/yedek yol (donanim okuyucusu _barkodTus'ta islenir)
         onSubmitted: (v) {
           final kod = v.trim();
           _barkodCtrl.clear();
@@ -159,12 +160,21 @@ extension _TartiBarkod on _AddItemModalState {
 
   // Odak bir metin kutusunda DEGILKEN okutulan kod (urun kartina dokunulduktan sonra okutma gibi).
   bool _barkodTus(KeyEvent e) {
-    if (!mounted || e is! KeyDownEvent || _tartiPencereAcik) return false;
+    if (!mounted || (e is! KeyDownEvent && e is! KeyRepeatEvent) || _tartiPencereAcik) return false;
     if (ModalRoute.of(context)?.isCurrent != true) return false; // odeme/varyant/not penceresi acik
     final pf = FocusManager.instance.primaryFocus;
-    if (pf?.context?.findAncestorWidgetOfExactType<EditableText>() != null) return false; // insan/okuyucu kutuya yaziyor
     final k = e.logicalKey;
     final simdi = DateTime.now().millisecondsSinceEpoch;
+    if (_barkodAlani && pf == _barkodOdak) {
+      // Tek karekodda birden cok terazi barkodu: odak birakilmadan, karakter dusmeden islenir (barkod_alan_girdisi.dart)
+      final h = HardwareKeyboard.instance;
+      final r = BarkodAlanGirdisi.isle(_barkodCtrl, _barkodTampon, k, e.character, simdi,
+          degistirici: h.isControlPressed || h.isAltPressed || h.isMetaPressed);
+      if (r.kod != null) _okutmaEkle(r.kod!);
+      return r.yut;
+    }
+    if (e is! KeyDownEvent) return false;
+    if (pf?.context?.findAncestorWidgetOfExactType<EditableText>() != null) return false; // insan/okuyucu kutuya yaziyor
     if (k == LogicalKeyboardKey.enter || k == LogicalKeyboardKey.numpadEnter || k == LogicalKeyboardKey.tab) {
       final r = _barkodTampon.bitir(simdi, tab: k == LogicalKeyboardKey.tab);
       if (r.kod != null && _barkodAlani) _okutmaEkle(r.kod!);
